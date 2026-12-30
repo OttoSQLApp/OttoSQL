@@ -1,0 +1,9 @@
+# DuckDB's static library, fetched by scripts/duckdb.sh. Both can be set outside for another target.
+[env]
+DUCKDB_LIB_DIR = { value = ".duckdb/host", relative = true }
+DUCKDB_STATIC = "1"
+
+# The C runtime inside the program, as DuckDB's library is built for, and so that a PC needs nothing
+# of Microsoft's installed first.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
