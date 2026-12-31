@@ -28,23 +28,22 @@ pub struct Library {
 
 impl Library {
     pub fn default_path() -> Option<PathBuf> {
-        directories::ProjectDirs::from("dev", "ottosql", "ottosql")
+        directories::ProjectDirs::from("com", "ottosql", "ottosql")
             .map(|dirs| dirs.config_dir().join("connections.json"))
     }
 
-    /// On the first launch under the name OttoSQL, copies across what was saved
-    /// when the app was dbsql: connections, passwords, AI keys and settings. The
-    /// old folder stays as it was. Returns what to tell the user if that failed.
+    /// On the first launch under the name com.ottosql.ottosql, copies across what
+    /// was saved under an older one: connections, passwords, AI keys, settings and
+    /// history. On macOS that's dev.ottosql.ottosql, the name until 2026-12-31
+    /// (elsewhere the folder never had that part in it), or else dbsql, the app's
+    /// name until 2026-11-01. The old folder stays as it was. Returns what to tell
+    /// the user if that failed.
     pub fn adopt_old_folder() -> Option<String> {
-        let old = directories::ProjectDirs::from("dev", "dbsql", "dbsql")?.config_dir().to_path_buf();
+        let folder =
+            |of, app| Some(directories::ProjectDirs::from("dev", of, app)?.config_dir().to_path_buf());
+        let olds = [folder("ottosql", "ottosql")?, folder("dbsql", "dbsql")?];
         let path = Self::default_path()?;
-        let new = path.parent()?;
-        copy_old_folder(&old, new).err().map(|e| {
-            format!(
-                "Couldn't bring your connections over from dbsql ({e}). They're still in {}.",
-                old.display()
-            )
-        })
+        adopt_newest(&olds, path.parent()?)
     }
 
     /// Loads the library. A missing file is an empty library; a corrupt one is
@@ -126,6 +125,44 @@ impl Library {
         let tmp = self.path.with_extension("json.tmp");
         fs::write(&tmp, json)?;
         fs::rename(&tmp, &self.path)
+    }
+}
+
+/// Copies the first of `olds` that exists, newest name first, to `new`, unless
+/// something's there. One that can't be copied is reported, not passed over for an
+/// older one, whose connections would be out of date.
+fn adopt_newest(olds: &[PathBuf], new: &Path) -> Option<String> {
+    let old = olds.iter().find(|old| old.is_dir())?;
+    match copy_old_folder(old, new) {
+        Ok(true) => {
+            follow_files(old, new);
+            None
+        }
+        Ok(false) => None,
+        Err(e) => Some(format!(
+            "Couldn't bring your saved connections over ({e}). They're still in {}.",
+            old.display()
+        )),
+    }
+}
+
+/// Points the connections in `new` whose files came along from `old`, such as the
+/// sample's, at the copies. Left as they are if anything's wrong: the old files stay.
+fn follow_files(old: &Path, new: &Path) {
+    let path = new.join("connections.json");
+    let Ok(text) = fs::read_to_string(&path) else { return };
+    let Ok(mut file) = serde_json::from_str::<LibraryFile>(&text) else { return };
+    let mut moved = false;
+    for connection in &mut file.connections {
+        if let Ok(rest) = Path::new(&connection.file.path).strip_prefix(old)
+            && new.join(rest).is_file()
+        {
+            connection.file.path = new.join(rest).display().to_string();
+            moved = true;
+        }
+    }
+    if moved {
+        let _ = Library { path, connections: file.connections, blocked: None }.save();
     }
 }
 
@@ -267,6 +304,73 @@ mod tests {
         assert!(copy_old_folder(&old, &new).unwrap());
         assert_eq!(fs::read_to_string(new.join("connections.json")).unwrap(), "the connections");
         assert!(!cut_short.exists());
+    }
+
+    /// Both older names' folders are there on this kind of computer, as on the
+    /// author's: the newer one's connections are the ones to keep.
+    #[test]
+    fn the_newest_old_folder_is_the_one_brought_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let [dev, dbsql] = ["dev.ottosql.ottosql", "dev.dbsql.dbsql"].map(|name| dir.path().join(name));
+        for (old, text) in [(&dev, "newer"), (&dbsql, "older")] {
+            fs::create_dir(old).unwrap();
+            fs::write(old.join("connections.json"), text).unwrap();
+        }
+        let new = dir.path().join("com.ottosql.ottosql");
+        assert_eq!(adopt_newest(&[dev.clone(), dbsql.clone()], &new), None);
+        assert_eq!(fs::read_to_string(new.join("connections.json")).unwrap(), "newer");
+
+        // And the oldest, for someone who last ran it as dbsql.
+        fs::remove_dir_all(&new).unwrap();
+        fs::remove_dir_all(&dev).unwrap();
+        assert_eq!(adopt_newest(&[dev, dbsql], &new), None);
+        assert_eq!(fs::read_to_string(new.join("connections.json")).unwrap(), "older");
+    }
+
+    #[test]
+    fn a_connection_to_a_file_in_the_old_folder_follows_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (old, new) = (dir.path().join("old"), dir.path().join("new"));
+        fs::create_dir(&old).unwrap();
+        fs::write(old.join("sample.sqlite3"), "the shop").unwrap();
+        let elsewhere = dir.path().join("mine.sqlite3").display().to_string();
+        let gone = old.join("gone.sqlite3").display().to_string();
+        let (mut lib, _) = Library::load(old.join("connections.json"));
+        for path in [old.join("sample.sqlite3").display().to_string(), elsewhere.clone(), gone.clone()] {
+            let mut draft = Draft::new();
+            draft.set_driver(crate::model::Driver::Sqlite);
+            draft.path = path;
+            lib.upsert(draft.to_config(false).unwrap());
+        }
+        lib.save().unwrap();
+        let before = fs::read_to_string(old.join("connections.json")).unwrap();
+
+        assert_eq!(adopt_newest(std::slice::from_ref(&old), &new), None);
+        let (moved, warning) = Library::load(new.join("connections.json"));
+        assert_eq!(warning, None);
+        let paths: Vec<_> = moved.connections().iter().map(|c| c.file.path.clone()).collect();
+        assert_eq!(paths, [new.join("sample.sqlite3").display().to_string(), elsewhere, gone]);
+        let ids = |lib: &Library| lib.connections().iter().map(|c| c.id).collect::<Vec<_>>();
+        assert_eq!(ids(&moved), ids(&lib), "its password and history are found by its id");
+        assert_eq!(fs::read_to_string(old.join("connections.json")).unwrap(), before, "the old one stays");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_can_t_be_copied_is_said_and_not_passed_over() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (dev, dbsql) = (dir.path().join("dev"), old_folder(dir.path()));
+        fs::create_dir(&dev).unwrap();
+        fs::write(dev.join("connections.json"), "newer").unwrap();
+        fs::set_permissions(dev.join("connections.json"), fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(dev.join("connections.json")).is_ok() {
+            return; // root reads anything
+        }
+        let new = dir.path().join("new");
+        let said = adopt_newest(&[dev.clone(), dbsql], &new).unwrap();
+        assert!(said.contains(&dev.display().to_string()), "{said}");
+        assert!(!new.exists(), "the next launch tries again");
     }
 
     #[cfg(unix)]

@@ -35,6 +35,8 @@ pub(super) enum Request {
     ShowSettings,
     /// Settings, at its AI section.
     ShowAiSettings,
+    /// Settings, at Updates, checking at once.
+    CheckForUpdates,
     /// How SQL runs changed in this window; save it.
     SaveSettings,
     Close,
@@ -54,6 +56,7 @@ pub(super) struct DataWindow {
 }
 
 pub(super) struct WindowState {
+    viewport: ViewportId,
     pub workspace: Workspace,
     pub requests: Vec<Request>,
     /// Menu items chosen, for this window's next pass.
@@ -63,6 +66,8 @@ pub(super) struct WindowState {
     confirm_close: bool,
     /// Asking whether to drop them so the app can quit.
     confirm_quit: bool,
+    /// And whether it opens again after: Restart now, for an update.
+    restarting: bool,
     /// The answer to that: true to drop them and quit, false to stay.
     pub quit_answer: Option<bool>,
     /// Showing About, from the strip's Help menu.
@@ -88,12 +93,14 @@ impl DataWindow {
         size: Option<Vec2>,
     ) -> Self {
         let state = WindowState {
+            viewport,
             workspace,
             requests: Vec::new(),
             commands: Vec::new(),
             title: title.clone(),
             confirm_close: false,
             confirm_quit: false,
+            restarting: false,
             quit_answer: None,
             about: false,
             confirm_disconnect: false,
@@ -181,6 +188,7 @@ impl WindowState {
         if self.confirm_disconnect {
             self.confirm_disconnect_dialog(&ctx, &p);
         }
+        crate::update::views::whats_new(&ctx, &p, self.viewport, true);
         menu::publish(&ctx, || self.menu_state(&ctx));
         // The app's own passes run with the first window's, which a window
         // moved, resized or brought forward on its own doesn't have.
@@ -198,7 +206,8 @@ impl WindowState {
     }
 
     fn menu_state(&self, ctx: &egui::Context) -> MenuState {
-        if self.confirm_close || self.confirm_quit || self.about || self.confirm_disconnect {
+        let asking = self.confirm_close || self.confirm_quit || self.about || self.confirm_disconnect;
+        if asking || crate::update::views::whats_new_is_open(ctx, self.viewport) {
             MenuState::everywhere(ctx)
         } else {
             self.workspace.menu_state(ctx)
@@ -216,6 +225,7 @@ impl WindowState {
             EditConnection => self.ask(Request::EditConnection),
             Exit => self.ask(Request::Exit),
             About => self.about = true,
+            CheckForUpdates => self.ask(Request::CheckForUpdates),
             Notices => crate::notices::open(ctx),
             FullScreen => {
                 let on = ctx.input(|i| i.viewport().fullscreen).unwrap_or(false);
@@ -260,9 +270,10 @@ impl WindowState {
         }
     }
 
-    /// Asks whether to drop its staged edits so the app can quit.
-    pub fn ask_to_quit(&mut self) {
+    /// Asks whether to drop its staged edits so the app can quit, or restart.
+    pub fn ask_to_quit(&mut self, restarting: bool) {
         self.confirm_quit = true;
+        self.restarting = restarting;
     }
 
     /// Whether it's waiting for an answer about quitting.
@@ -335,7 +346,9 @@ impl WindowState {
     /// `confirm_quit`, for the app to quit.
     fn confirm_close_dialog(&mut self, ctx: &egui::Context, p: &Palette) {
         let quitting = self.confirm_quit;
-        let (title, drop) = if quitting {
+        let (title, drop) = if quitting && self.restarting {
+            (format!("Restart {}?", crate::APP_NAME), "Discard and restart")
+        } else if quitting {
             (format!("Quit {}?", crate::APP_NAME), "Discard and quit")
         } else {
             ("Close this window?".to_owned(), "Discard and close")

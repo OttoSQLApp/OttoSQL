@@ -3,8 +3,8 @@
 //! picks the section: Appearance (the theme), Data table and Query editor
 //! (fonts and sizes, each with a live preview drawn by the real grid and
 //! editor), AI (provider, key and model for the AI panel), Startup (what
-//! the app opens with), and Secrets (what saved passwords and keys are locked
-//! to, 2026-12-12). A change
+//! the app opens with), Secrets (what saved passwords and keys are locked
+//! to, 2026-12-12), and Updates (new versions of OttoSQL, 2026-12-31). A change
 //! applies to every window at once; the app saves it on its next tick,
 //! which the window wakes it for.
 
@@ -28,9 +28,10 @@ use crate::model::{Driver, Environment};
 use crate::secrets::SecretStore;
 use crate::settings::{
     self, Density, EditorText, HistorySettings, InterfaceSize, InterfaceText, Keep, KeepFor, Settings,
-    Startup, TableText, ThemeChoice, clamp_size,
+    Startup, TableText, ThemeChoice, Updating, clamp_size,
 };
 use crate::theme::{Palette, mono, sans, semibold};
+use crate::update::{self, Ask, Tone, views};
 use crate::vault::{self, KeyPlace};
 use crate::widgets::{self, Icon, InputOpts, Kind};
 use crate::workspace::CLOSE;
@@ -63,6 +64,7 @@ enum Section {
     Startup,
     History,
     Secrets,
+    Updates,
 }
 
 /// Which setting a font list picks for.
@@ -112,6 +114,7 @@ pub(super) struct SettingsState {
     pub font_colors: bool,
     pub startup: Startup,
     pub history: HistorySettings,
+    pub updates: Updating,
     /// A setting changed and hasn't been saved yet.
     pub changed: bool,
     /// The window's size now, once it's on screen as a window of its own.
@@ -201,6 +204,11 @@ enum Check {
     Done(Result<usize, String>),
 }
 
+/// The Settings window; there's only ever one.
+fn window() -> ViewportId {
+    ViewportId::from_hash_of("settings-window")
+}
+
 impl SettingsWindow {
     /// The size it opens at: as last left, but never under [`SIZE`].
     pub fn size_for(settings: &Settings) -> Vec2 {
@@ -226,6 +234,7 @@ impl SettingsWindow {
             font_colors: settings.font_colors,
             startup: settings.startup,
             history: settings.history,
+            updates: settings.updates,
             changed: false,
             size: None,
             closed: false,
@@ -257,7 +266,7 @@ impl SettingsWindow {
             kept: KeptPane::default(),
         };
         Self {
-            viewport: ViewportId::from_hash_of("settings-window"),
+            viewport: window(),
             state: Arc::new(Mutex::new(state)),
             position,
             size: Self::size_for(settings),
@@ -268,6 +277,13 @@ impl SettingsWindow {
     pub fn show_ai(&self) {
         let mut state = self.state.lock().expect("settings state");
         state.section = Section::Ai;
+        state.list = None;
+    }
+
+    /// Turns to the Updates section.
+    pub fn show_updates(&self) {
+        let mut state = self.state.lock().expect("settings state");
+        state.section = Section::Updates;
         state.list = None;
     }
 
@@ -324,6 +340,7 @@ impl SettingsState {
                     (Section::Startup, Icon::NewWindow, "Startup"),
                     (Section::History, Icon::Clock, "History"),
                     (Section::Secrets, Icon::Lock, "Secrets"),
+                    (Section::Updates, Icon::Download, "Updates"),
                 ];
                 for (section, icon, label) in sections {
                     if widgets::side_item(ui, &p.on_panel(), icon, label, self.section == section).clicked() {
@@ -352,6 +369,7 @@ impl SettingsState {
                         Section::Startup => self.startup_section(ui, &p),
                         Section::History => self.history_section(ui, &p),
                         Section::Secrets => self.secrets_section(ui, &p),
+                        Section::Updates => self.updates_section(ui, &p),
                     })
                     .inner
             })
@@ -359,6 +377,7 @@ impl SettingsState {
         if changed {
             self.publish(&ctx);
         }
+        views::whats_new(&ctx, &p, window(), false);
     }
 
     /// Applies the settings to every window, and asks the app to save them.
@@ -368,6 +387,7 @@ impl SettingsState {
         ctx.set_theme(self.theme.preference());
         fonts::apply(ctx, &self.interface, &self.table, &self.editor);
         crate::font_colors::set(ctx, self.font_colors);
+        settings::set_updating(ctx, self.updates);
         self.changed = true;
         ctx.request_repaint_of(ViewportId::ROOT);
     }
@@ -784,6 +804,92 @@ impl SettingsState {
             changed |= ui.add_enabled(self.startup.reopen, check).changed();
         });
         aside(ui, p, "Otherwise their windows open on Connections, ready to connect.");
+        changed
+    }
+
+    /// New versions of OttoSQL (design/auto-update.html; the setting's layout is
+    /// the user's own, 2026-12-31).
+    fn updates_section(&mut self, ui: &mut Ui, p: &Palette) -> bool {
+        heading(
+            ui,
+            p,
+            "Updates",
+            "From OttoSQL's releases on GitHub. Only versions carrying OttoSQL's signature are installed.",
+        );
+        let updates = update::get(ui.ctx());
+        let status = updates.status(self.updates, std::time::SystemTime::now());
+        row(ui, p, "Version", |ui| {
+            let version = format!("{} {}", crate::APP_NAME, updates.current());
+            ui.label(RichText::new(version).font(sans(12.5)).color(p.fg));
+            ui.add_space(4.0);
+            if views::small_button(ui, p, Kind::Outline, "Check now", status.can_check).clicked() {
+                updates.ask(Ask::Check, ui.ctx());
+            }
+        });
+        let color = match status.tone {
+            Tone::Plain => p.muted,
+            Tone::Good => p.ok,
+            Tone::Bad => p.err,
+        };
+        ui.add_space(-8.0);
+        close_under(ui, 0.0, |ui| {
+            ui.add(egui::Label::new(RichText::new(&status.text).font(sans(12.0)).color(color)).wrap());
+            if let Some(share) = status.progress {
+                views::meter(ui, p, 220.0, share);
+            }
+            if !status.acts.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 16.0;
+                    for act in status.acts {
+                        if views::link(ui, p, views::label(act), 12.0) {
+                            views::do_it(ui.ctx(), act, window());
+                        }
+                    }
+                });
+            }
+        });
+        ui.add_space(12.0);
+
+        let mut changed = false;
+        let works = updates.works();
+        row(ui, p, "Automatic", |ui| {
+            let text = RichText::new("Check for new versions once a day").font(sans(12.5));
+            let check = egui::Checkbox::new(&mut self.updates.check, text);
+            changed |= ui.add_enabled(works, check).changed();
+        });
+        ui.add_space(-6.0);
+        // What to do with one, under the box it belongs to; grey, not gone, while it's off.
+        let choices = [
+            (false, "Tell me, and download only when I say so", "You see it's out, with a Download button."),
+            (true, "Download and install automatically", "In the background, and it goes in when you quit."),
+        ];
+        for (automatic, name, about) in choices {
+            let on = works && self.updates.check;
+            close_under(ui, 23.0, |ui| {
+                let text = RichText::new(name).font(sans(12.5));
+                let radio = egui::RadioButton::new(self.updates.automatic == automatic, text);
+                if ui.add_enabled(on, radio).clicked() && self.updates.automatic != automatic {
+                    self.updates.automatic = automatic;
+                    changed = true;
+                }
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.add_space(ui.spacing().icon_width + ui.spacing().icon_spacing);
+                    let color = if on { p.muted } else { p.faint };
+                    ui.label(RichText::new(about).font(sans(12.0)).color(color));
+                });
+            });
+            ui.add_space(4.0);
+        }
+        ui.add_space(8.0);
+        row(ui, p, "What's sent", |ui| {
+            ui.label(RichText::new("Nothing about you").font(sans(12.5)).color(p.fg));
+        });
+        aside(
+            ui,
+            p,
+            "Checking asks GitHub for one small file, with no ID. GitHub sees your IP address, as any website does. Besides this, OttoSQL contacts only your databases and the AI you choose.",
+        );
         changed
     }
 
@@ -1754,6 +1860,18 @@ fn picker(
         ui.painter().rect_stroke(rect.expand(2.0), 8, Stroke::new(1.5, p.accent), StrokeKind::Outside);
     }
     response
+}
+
+/// Lines under a setting, close together, lined up with the controls or `by` further in.
+fn close_under(ui: &mut Ui, by: f32, add: impl FnOnce(&mut Ui)) {
+    ui.horizontal_top(|ui| {
+        ui.add_space(LABEL_WIDTH + 8.0 + by);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.spacing_mut().interact_size.y = 18.0;
+            add(ui);
+        });
+    });
 }
 
 /// A note under a setting, lined up with the controls.

@@ -5,6 +5,7 @@
 
 pub mod fake_ai;
 pub mod importing;
+pub mod updates;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

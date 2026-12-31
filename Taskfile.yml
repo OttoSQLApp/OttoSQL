@@ -5,6 +5,7 @@ version: '3'
 vars:
   # Under target/, so it's never committed. They stay across ssh-down and ssh-up.
   SSH_KEYS: '{{.ROOT_DIR}}/target/ssh-test-keys'
+  CLICKHOUSE_CERTS: '{{.ROOT_DIR}}/target/clickhouse-test-certs'
 
 tasks:
   default:
@@ -34,6 +35,36 @@ tasks:
         || cargo install --locked --force cargo-about --version {{.CARGO_ABOUT_VERSION}} --features cli
         --root "{{.ROOT_DIR}}/target/tools/cargo-about"
       - CARGO_ABOUT="{{.CARGO_ABOUT}}" scripts/notices.sh target/notices/THIRD-PARTY-NOTICES.html
+
+  servers-up:
+    desc: Start new PostgreSQL, MySQL and MariaDB servers for the tests, apart from any you have
+    cmds:
+      - scripts/database-test-env.sh up
+
+  servers-down:
+    desc: Stop and remove those servers, with what's in them
+    cmds:
+      - scripts/database-test-env.sh down
+
+  servers-test:
+    desc: Run every test with every server, as GitHub does, after servers-up and clickhouse-up
+    env:
+      OTTOSQL_TEST_SERVERS: all
+      OTTOSQL_TEST_CLICKHOUSE: root:dbsql-test@127.0.0.1:8123/dbsql_test
+      OTTOSQL_TEST_CLICKHOUSE_OLDEST: root:dbsql-test@127.0.0.1:8124/dbsql_test
+      OTTOSQL_TEST_CLICKHOUSE_TLS: '{{.CLICKHOUSE_CERTS}}'
+    cmds:
+      - env $(scripts/database-test-env.sh env) cargo test --no-fail-fast
+
+  clickhouse-up:
+    desc: Start two ClickHouse servers for trying and testing, the newest and the oldest OttoSQL works with
+    cmds:
+      - scripts/clickhouse-test-env.sh up "{{.CLICKHOUSE_CERTS}}"
+
+  clickhouse-down:
+    desc: Stop and remove both, with what's in them
+    cmds:
+      - scripts/clickhouse-test-env.sh down
 
   ssh-up:
     desc: Start an SSH server for trying and testing, with a PostgreSQL and a MySQL only it can reach

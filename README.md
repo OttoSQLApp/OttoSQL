@@ -82,7 +82,8 @@ checked against the rows before it's staged.
 ## No server in between
 
 OttoSQL connects to your databases straight from your computer, and Otto's requests go straight to
-the AI you picked, with your key. Nothing about you or how you use OttoSQL is sent anywhere.
+the AI you picked, with your key. Nothing about you or how you use OttoSQL is sent anywhere. Once a
+day it asks GitHub whether a newer version is out, with no ID; Settings → Updates turns that off.
 
 ## Build from source
 
@@ -111,7 +112,7 @@ cargo run --release --example sample_db -- ~/ottosql-sample.sqlite3
 
 | | macOS | Windows | Linux |
 |---|---|---|---|
-| Saved connections | `~/Library/Application Support/dev.ottosql.ottosql/connections.json` | `%APPDATA%\ottosql\ottosql\config\connections.json` | `~/.config/ottosql/connections.json` |
+| Saved connections | `~/Library/Application Support/com.ottosql.ottosql/connections.json` | `%APPDATA%\ottosql\ottosql\config\connections.json` | `~/.config/ottosql/connections.json` |
 | Passwords and AI keys, encrypted | `passwords.json` and `ai-keys.json` beside it | the same | the same |
 | Settings and query history | `settings.json` and `history.sqlite` beside it | the same | the same |
 
@@ -143,6 +144,18 @@ OTTOSQL_TEST_WRITE=1 OTTOSQL_TEST_MYSQL='root:ottosql-test@127.0.0.1:3306/ottosq
   cargo test --test live_servers -- --nocapture
 ```
 
+To run every test with every server, as CI does on Linux: these start new ones in Docker, with
+names and ports of their own (`scripts/database-test-env.sh`, `scripts/clickhouse-test-env.sh`),
+and a test fails if one of them is missing:
+
+```sh
+task servers-up
+task clickhouse-up
+task servers-test
+task servers-down
+task clickhouse-down
+```
+
 The AI's tests reach real servers only when asked: `OTTOSQL_TEST_NETWORK=1` tries the providers'
 APIs with keys that can't work, so it costs nothing, and `OTTOSQL_TEST_OLLAMA` names a local
 OpenAI-compatible server:
@@ -153,8 +166,9 @@ OTTOSQL_TEST_OLLAMA=http://127.0.0.1:11434/v1 cargo test --lib network -- --noca
 ```
 
 `tests/every_database.rs` runs the same tests on every database: SQLite always, and each server
-named above when `OTTOSQL_TEST_WRITE=1` is set too (PostgreSQL's by `OTTOSQL_TEST_PG_WRITE`), as
-they make and drop tables of their own:
+named above when `OTTOSQL_TEST_WRITE=1` is set too (PostgreSQL's by `OTTOSQL_TEST_PG_WRITE`,
+ClickHouse's by `OTTOSQL_TEST_CLICKHOUSE`, and one of the oldest version OttoSQL works with by
+`OTTOSQL_TEST_CLICKHOUSE_OLDEST`), as they make and drop tables of their own:
 
 ```sh
 cargo test --test every_database

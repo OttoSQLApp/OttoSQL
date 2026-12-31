@@ -12,9 +12,9 @@ use ottosql::secrets::FileSecrets;
 use ottosql::settings::Settings;
 
 fn main() -> eframe::Result {
-    // Velopack's install, update and uninstall steps run first, and may end the process here.
-    // In a copy it didn't install, as under `cargo run`, it does nothing.
-    velopack::VelopackApp::build().run();
+    // The installer's steps run first, and may end the process here (src/update). In a copy
+    // it didn't install, as under `cargo run`, this does nothing.
+    ottosql::update::start();
     // Before anything reads the folder.
     let adopt_warning = Library::adopt_old_folder();
     let path = Library::default_path().unwrap_or_else(|| "connections.json".into());
@@ -56,6 +56,9 @@ fn main() -> eframe::Result {
             ottosql::settings::set_ai(&cc.egui_ctx, settings.ai.clone());
             ottosql::settings::set_structure_tabs(&cc.egui_ctx, settings.structure_tabs);
             ottosql::settings::set_row_side_by_side(&cc.egui_ctx, settings.row_side_by_side);
+            // New versions of OttoSQL (XP-10), and what's known of them beside the library.
+            let updates = ottosql::update::Updates::open(ottosql::update::Updates::beside(&path));
+            ottosql::update::install(&cc.egui_ctx, Arc::new(updates));
             // What ran, kept beside the library (QRY-15).
             ottosql::settings::set_history(&cc.egui_ctx, settings.history);
             let history = ottosql::history::History::open(&ottosql::history::History::beside(&path));

@@ -367,6 +367,10 @@ pub struct ConnectApp {
     /// Quit (Exit off macOS) was chosen: the windows with staged edits are
     /// asked in turn whether to drop them, before any window closes.
     exiting: bool,
+    /// It opens again after: Restart now, for an update.
+    restarting: bool,
+    /// The updates as last drawn, by their version (`Updates::version`).
+    updates_drawn: u64,
     /// Those whose staged edits may be dropped, so far.
     let_go: HashSet<ViewportId>,
     /// Whether the first window has had its own title yet (`first_window`).
@@ -440,6 +444,8 @@ impl ConnectApp {
             settings_window: None,
             menu: None,
             exiting: false,
+            restarting: false,
+            updates_drawn: 0,
             let_go: HashSet::new(),
             titled: false,
             last_session: LastSession::in_memory(),
@@ -1214,6 +1220,35 @@ impl ConnectApp {
         }
     }
 
+    /// Settings, at Updates, checking for a new version at once.
+    fn check_for_updates(&mut self, ctx: &egui::Context) {
+        self.open_settings(ctx);
+        if let Some(window) = &self.settings_window {
+            window.show_updates();
+            ctx.request_repaint_of(window.viewport);
+        }
+        crate::update::get(ctx).ask(crate::update::Ask::Check, ctx);
+    }
+
+    /// Checks for a new version when a day's gone by, and does what the windows
+    /// asked for about one (src/update); then every window says what's new of it.
+    fn serve_updates(&mut self, ctx: &egui::Context) {
+        let updates = crate::update::get(ctx);
+        app_settings::set_updating(ctx, self.settings.updates);
+        if updates.take_restart() && !self.exiting && !self.quitting {
+            self.restarting = true;
+            self.start_quit(ctx);
+        }
+        updates.tick(self.settings.updates, std::time::SystemTime::now(), self.runtime.handle(), ctx);
+        let now = updates.version();
+        if std::mem::replace(&mut self.updates_drawn, now) != now {
+            let windows = self.windows.iter().map(|w| w.viewport);
+            for viewport in windows.chain(self.settings_window.as_ref().map(|w| w.viewport)) {
+                ctx.request_repaint_of(viewport);
+            }
+        }
+    }
+
     /// Saves what changed in the Settings window, and redraws every window in
     /// the new look; drops the window once it's closed, keeping its size.
     fn serve_settings(&mut self, ctx: &egui::Context) {
@@ -1235,6 +1270,7 @@ impl ConnectApp {
                     }
                 }
                 self.settings.startup = state.startup;
+                self.settings.updates = state.updates;
                 if self.settings.history != state.history {
                     // Kept for less: what's older goes now, not at the next launch.
                     prune = self.settings.history.keep_for != state.history.keep_for;
@@ -1305,6 +1341,9 @@ impl ConnectApp {
         if cancelled {
             self.exiting = false;
             self.let_go.clear();
+            if std::mem::take(&mut self.restarting) {
+                crate::update::get(ctx).stay();
+            }
             return;
         }
         if asking {
@@ -1312,7 +1351,7 @@ impl ConnectApp {
         }
         if let Some(viewport) = next {
             if let Some(window) = self.windows.iter().find(|w| w.viewport == viewport) {
-                window.state.lock().expect("window state").ask_to_quit();
+                window.state.lock().expect("window state").ask_to_quit(self.restarting);
             }
             ctx.send_viewport_cmd_to(viewport, ViewportCommand::Focus);
             ctx.request_repaint_of(viewport);
@@ -1357,6 +1396,10 @@ impl ConnectApp {
         }
         if command == Command::Notices {
             crate::notices::open(ctx);
+            return;
+        }
+        if command == Command::CheckForUpdates {
+            self.check_for_updates(ctx);
             return;
         }
         if let Some(window) = self.windows.iter().find(|w| w.viewport == target) {
@@ -1596,6 +1639,7 @@ impl ConnectApp {
         let mut exit = false;
         let mut show_settings = false;
         let mut show_ai_settings = false;
+        let mut check_for_updates = false;
         let mut save_settings = false;
         for (index, window) in self.windows.iter().enumerate() {
             let requests = std::mem::take(&mut window.state.lock().expect("window state").requests);
@@ -1616,6 +1660,7 @@ impl ConnectApp {
                     Request::Exit => exit = true,
                     Request::ShowSettings => show_settings = true,
                     Request::ShowAiSettings => show_ai_settings = true,
+                    Request::CheckForUpdates => check_for_updates = true,
                     Request::SaveSettings => save_settings = true,
                 }
             }
@@ -1652,6 +1697,9 @@ impl ConnectApp {
         }
         if show_ai_settings {
             self.open_ai_settings(ctx);
+        }
+        if check_for_updates {
+            self.check_for_updates(ctx);
         }
         if save_settings {
             self.save_settings(ctx);
@@ -1972,6 +2020,7 @@ impl eframe::App for ConnectApp {
         self.serve_windows(ctx);
         self.serve_menu(ctx);
         self.serve_settings(ctx);
+        self.serve_updates(ctx);
         // Quit from the Dock, logout or shutdown, with edits staged: the same
         // questions as Quit's (quit_hook).
         let staged =
@@ -2059,6 +2108,10 @@ impl eframe::App for ConnectApp {
     fn on_exit(&mut self) {
         if let Some(ctx) = self.ctx.clone() {
             self.save_session_now(&ctx);
+            // A new version goes in once this process has ended (src/update).
+            if let Err(e) = crate::update::get(&ctx).leave(self.settings.updates) {
+                eprintln!("OttoSQL: the update wasn't put in: {e}");
+            }
         }
         if let Some(ends) = crate::db::end_all() {
             let _ = self.runtime.block_on(async { tokio::time::timeout(UNTIL_ENDED, ends).await });

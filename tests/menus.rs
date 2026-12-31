@@ -114,11 +114,11 @@ fn help_offers_the_third_party_notices_where_there_is_a_page() {
     };
     let help = |mac, notices| names(menu::menus_with(mac, notices));
     assert_eq!(help(true, true), ["Third-Party Notices"]);
-    assert_eq!(help(false, true), ["Third-Party Notices", "—", "About OttoSQL"]);
+    assert_eq!(help(false, true), ["Third-Party Notices", "—", "Check for Updates…", "About OttoSQL"]);
     assert!(help(true, false).is_empty(), "the Search box macOS adds is all");
-    assert_eq!(help(false, false), ["About OttoSQL"]);
+    assert_eq!(help(false, false), ["Check for Updates…", "About OttoSQL"]);
     // These tests' program has no page beside it, so it gets the second kind.
-    assert_eq!(names(menu::menus(false)), ["About OttoSQL"]);
+    assert_eq!(names(menu::menus(false)), ["Check for Updates…", "About OttoSQL"]);
     assert!(
         MenuState::everywhere(&egui::Context::default()).is_lit(Command::Notices),
         "lit wherever About is"

@@ -3275,6 +3275,8 @@ impl Workspace {
                 let tip = widgets::key_tip(p, "New query", &query_hint, more);
                 let sql = widgets::word_button(ui, p, "SQL", "New query").on_hover_ui(tip);
                 new_query = sql.clicked();
+                // A new version of OttoSQL, left of them (design/auto-update.html).
+                crate::update::views::word(ui, p, self.viewport);
             });
         });
         if new_query {

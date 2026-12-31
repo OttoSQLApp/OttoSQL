@@ -3,8 +3,10 @@
 # Ubuntu 20.04+), packages each
 # with Velopack (installers, portable copies, and the update packages the app updates itself from),
 # and drafts a GitHub release with them when a version tag is pushed: `git tag v0.1.0` and
-# `git push origin v0.1.0`, the tag matching Cargo.toml's version. Nothing is published until the
-# draft is: check it, then press Publish.
+# `git push origin v0.1.0`, the tag matching Cargo.toml's version and CHANGELOG.md's dated section
+# for it, which the release page carries. Nothing is published until the draft is: check it, sign
+# it, then press Publish. Signing adds OttoSQL-update.json, which tells installed copies of the
+# release; it's done by hand with OttoSQL's own key, which GitHub never has.
 #
 # Run by hand instead (Actions → Release → Run workflow), it only builds and packages, and keeps
 # the packages on the run's page for a week: a dry run.
@@ -51,6 +53,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
+      changes: ${{ steps.changes.outputs.changes }}
     steps:
       - uses: actions/checkout@v7
       - name: From Cargo.toml, and the same as the tag
@@ -66,6 +69,30 @@ jobs:
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "Version $version"
+      # Before anything is built: a release needs its changes, and the keys its update is signed with.
+      - name: What's new, and the update keys
+        id: changes
+        if: github.ref_type == 'tag'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if ! grep -qE "^## ${VERSION//./\\.} \([0-9]{4}-[0-9]{2}-[0-9]{2}\)$" CHANGELOG.md; then
+            echo "::error::CHANGELOG.md needs a section headed '## $VERSION (2027-01-12)', with the day it comes out."
+            exit 1
+          fi
+          changes=$(awk -v version="$VERSION" '/^## / { on = ($2 == version); next } on' CHANGELOG.md)
+          if ! grep -q '^- ' <<< "$changes"; then
+            echo "::error::CHANGELOG.md says nothing of $VERSION."
+            exit 1
+          fi
+          for key in main spare; do
+            if ! grep -q '^RW' "assets/update-keys/$key.pub"; then
+              echo "::error::assets/update-keys/$key.pub isn't made yet, so copies of this version could never update."
+              exit 1
+            fi
+          done
+          end=$(openssl rand -hex 8)
+          printf 'changes<<%s\n%s\n%s\n' "$end" "$changes" "$end" >> "$GITHUB_OUTPUT"
 
   # The licences of every crate the program is built from, for all its systems at once, of DuckDB's
   # library, and of the fonts it bundles.
@@ -204,15 +231,7 @@ jobs:
           cp LICENSE "$dir/LICENSE.txt"
           ls -la "$dir"
 
-      # The last release's packages, so this one's can be deltas from it. None the first time.
-      - name: The last release
-        env:
-          REPO_URL: https://github.com/${{ github.repository }}
-          VPK_TOKEN: ${{ github.token }}
-        run: |
-          vpk download github --repoUrl "$REPO_URL" --channel "$CHANNEL" --pre -o releases \
-            || echo "No earlier release, so full packages only."
-
+      # Full packages only: OttoSQL downloads a new version whole, so there are no deltas to make.
       - name: Package
         run: |
           common=(--packId OttoSQL --packVersion "$VERSION" --packTitle OttoSQL
@@ -223,7 +242,7 @@ jobs:
               # that runs on both; the .pkg allows x86_64 and arm64 whatever it's given (checked).
               # The bundle the Build step made, which vpk keeps as it is but for its updater.
               vpk pack "${common[@]}" --packDir stage/OttoSQL.app --mainExe OttoSQL \
-                --icon assets/icon/ottosql.icns --bundleId dev.ottosql.ottosql
+                --icon assets/icon/ottosql.icns --bundleId com.ottosql.ottosql
               # The download Mac users expect: the app beside a shortcut to Applications, to drag
               # across. The same app as the portable zip's, so it updates itself wherever it goes.
               dmg=$(mktemp -d)
@@ -267,6 +286,22 @@ jobs:
       TAG: ${{ github.ref_name }}
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
+      CHANGES: ${{ needs.version.outputs.changes }}
+      # The Homebrew tap is updated by hand once the draft is published.
+      NOTES: |
+        ## Installing it
+
+        Copies that are installed already update themselves. OttoSQL isn't signed by Apple or Microsoft yet, so your computer asks before it opens the first time.
+
+        **macOS**: install it with [Homebrew](https://brew.sh), and it just opens:
+
+        ```sh
+        brew install --cask OttoSQLApp/tap/ottosql
+        ```
+
+        Or download `OttoSQL.dmg`, open OttoSQL once, then choose Open Anyway in System Settings → Privacy & Security.
+
+        **Windows**: when Windows stops the installer, choose More info, then Run anyway.
     steps:
       - uses: actions/download-artifact@v8
         with:
@@ -274,16 +309,11 @@ jobs:
           path: dist
       - name: Draft it, with every system's packages
         run: |
-          files=()
-          for f in dist/*/*; do
-            name=$(basename "$f")
-            # Earlier versions' packages came down only to make deltas; they stay in their releases.
-            case "$name" in
-              OttoSQL-*.nupkg) [[ "$name" == "OttoSQL-$VERSION-"* ]] || continue ;;
-            esac
-            files+=("$f")
-          done
+          files=(dist/*/*)
           printf '%s\n' "${files[@]}"
-          gh release create "$TAG" --draft --prerelease --verify-tag --title "OttoSQL $VERSION" \
-            --notes "A test build, not signed yet: on macOS, right-click OttoSQL and choose Open the first time; on Windows, choose More info, then Run anyway." \
+          # Not as a pre-release: GitHub leaves those out of releases/latest, where copies of
+          # OttoSQL look for new versions.
+          gh release create "$TAG" --draft --verify-tag --title "OttoSQL $VERSION" \
+            --notes "$(printf "## What's new\n%s\n\n%s" "$CHANGES" "$NOTES")" \
             "${files[@]}"
+          echo "Drafted. Before it's published, sign it: copies of OttoSQL aren't told of it until then." >> "$GITHUB_STEP_SUMMARY"

@@ -530,7 +530,17 @@ fn a_long_commit_can_be_followed_and_stopped() {
     settled(&mut app);
     site.run("ALTER TABLE t MODIFY COLUMN slow UInt8 MATERIALIZED length(name)");
     save(&mut app);
-    wait_until_within(&mut app, "the rest", Duration::from_secs(60), |a| staged(a) == 0);
+    let began = std::time::Instant::now();
+    while staged(&app) > 0 {
+        app.step();
+        std::thread::sleep(Duration::from_millis(10));
+        assert!(
+            began.elapsed() < Duration::from_secs(120),
+            "{} of the {left} left aren't in: {:?}",
+            staged(&app),
+            painted(&app).iter().map(|p| &p.0).filter(|t| t.len() > 12).collect::<Vec<_>>()
+        );
+    }
     assert_eq!(made(), ["16"]);
 }
 

@@ -9,7 +9,7 @@
   <key>CFBundleName</key>
   <string>OttoSQL</string>
   <key>CFBundleIdentifier</key>
-  <string>dev.ottosql.ottosql</string>
+  <string>com.ottosql.ottosql</string>
   <key>CFBundleVersion</key>
   <string>@VERSION@</string>
   <key>CFBundleShortVersionString</key>

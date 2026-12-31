@@ -92,6 +92,8 @@ pub enum Command {
     FullScreen,
     Exit,
     About,
+    /// Settings → Updates, checking at once (XP-10).
+    CheckForUpdates,
     /// Help → Third-Party Notices: the page the packages carry, in the browser.
     Notices,
 }
@@ -215,6 +217,7 @@ pub fn menus_with(mac: bool, notices: bool) -> Vec<Menu> {
             title: crate::APP_NAME,
             entries: vec![
                 system(N::About),
+                Item(CheckForUpdates, "Check for Updates…"),
                 Line,
                 Item(Settings, "Settings…"),
                 Line,
@@ -367,6 +370,7 @@ pub fn menus_with(mac: bool, notices: bool) -> Vec<Menu> {
         if notices {
             help.push(Line);
         }
+        help.push(Item(CheckForUpdates, "Check for Updates…"));
         help.push(Item(About, "About OttoSQL"));
     }
     all.push(Menu { title: "Help", entries: help });
@@ -387,7 +391,9 @@ impl MenuState {
     pub fn everywhere(ctx: &egui::Context) -> Self {
         use Command::*;
         let mut state = Self::default();
-        for command in [Settings, NewConnection, Connections, FullScreen, Exit, About, Notices] {
+        for command in
+            [Settings, NewConnection, Connections, FullScreen, Exit, About, CheckForUpdates, Notices]
+        {
             state.light(command, true);
         }
         if ctx.input(|i| i.viewport().fullscreen).unwrap_or(false) {

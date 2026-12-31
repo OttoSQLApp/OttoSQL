@@ -545,7 +545,8 @@ async fn a_change_with_an_odd_name_is_followed_too() {
     let one = async |to: Address, n: usize| {
         let name = NAMES[n];
         let mut db = Own::new(&to, "odd").await;
-        let quoted = format!("`{}`", name.replace('\\', "\\\\").replace('`', "\\`"));
+        let quote = |name: &str| format!("`{}`", name.replace('\\', "\\\\").replace('`', "\\`"));
+        let (quoted, index_quoted) = (quote(name), quote(&format!("{name} i")));
         db.run(&format!("CREATE TABLE t (id UInt32, {quoted} String) ORDER BY id")).await;
         db.run("INSERT INTO t SELECT number, 'x' FROM numbers(10)").await;
         let changes = db
@@ -571,8 +572,17 @@ async fn a_change_with_an_odd_name_is_followed_too() {
                 }
                 if stops {
                     watch.stop();
+                    // Until what undoes it is asked for, however long that takes: let go before, the
+                    // change could be made before it's called off.
+                    let back = "SELECT count() FROM system.mutations \
+                         WHERE database = currentDatabase() AND NOT is_done AND NOT is_killed \
+                         AND command NOT LIKE '%LowCardinality%' AND command NOT LIKE '%MATERIALIZE%'";
+                    while rows(&run(&mut other, back).await)[0][0] == "0" {
+                        assert!(began.elapsed() < Duration::from_secs(60), "it isn't undone: {name}");
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
                 }
-                tokio::time::sleep(Duration::from_millis(700)).await;
+                tokio::time::sleep(Duration::from_millis(500)).await;
                 assert!(!over.load(Ordering::SeqCst), "it was said to be over: {name}, {stops}");
                 run(&mut other, "SYSTEM START MERGES t").await;
             };
@@ -581,8 +591,18 @@ async fn a_change_with_an_odd_name_is_followed_too() {
             match stops {
                 true => {
                     let failed = done.unwrap_err();
-                    assert!(said(&failed).contains(&format!("{name} is String again")), "{failed:?}");
+                    let told = said(&failed);
+                    assert!(told.contains(&format!("{name} is String again")), "{told}");
                     assert_eq!(db.is("t").await, format!("id UInt32, {name} String"));
+                    // The server lists the column first and the index a moment later: stopped in
+                    // between, the index is made, and said to be.
+                    let there = db.made("t").await.contains(" INDEX ");
+                    assert_eq!(told.contains("The other change is saved."), there, "{told}");
+                    assert_eq!(told.contains("and the index"), !there, "{told}");
+                    if there {
+                        db.run(&format!("ALTER TABLE t DROP INDEX {index_quoted}")).await;
+                        assert!(db.unfinished().await.is_empty(), "{:?}", db.unfinished().await);
+                    }
                 }
                 false => {
                     done.unwrap_or_else(|f| panic!("{name}: {f:?}"));

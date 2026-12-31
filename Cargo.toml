@@ -46,7 +46,12 @@ sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "time", "sync", "macros", "net", "io-util"] }
 uuid = { version = "1.29.0", features = ["v4", "serde", "v5"] }
 # Installs and updates (Velopack): the same version as `vpk` in .github/workflows/release.yml.
-velopack = "1.2.161"
+# `public-utils` only makes the names of its package types public.
+velopack = { version = "1.2.161", features = ["public-utils"] }
+# Updates (src/update): who signed one, whether it's newer, and the time it last checked, in words.
+chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
+minisign-verify = "0.3.2"
+semver = "1.0.28"
 # The same fontations as skrifa: copies of a font with its tabular digits as its 0–9.
 write-fonts = { version = "0.55.0", default-features = false, features = ["read", "tables"] }
 
@@ -54,6 +59,8 @@ write-fonts = { version = "0.55.0", default-features = false, features = ["read"
 egui_kittest = { version = "0.38.1", features = ["wgpu", "snapshot", "eframe"] }
 # egui's own shaper: tests that the bundled fonts draw text as typed.
 harfrust = "0.15.0"
+# Signs the tests' own updates, with keys made for each test (src/update/tests.rs).
+minisign = "0.11.0"
 # A certificate for the tests' own MySQL server (src/db/mysql_sign_in/tests.rs).
 rcgen = { version = "0.14.12", default-features = false, features = ["ring"] }
 tempfile = "3.27.0"
@@ -68,3 +75,7 @@ muda = { version = "0.21.2", default-features = false }
 core-graphics = "0.23.2"
 # Quitting from the Dock asks about staged edits (quit_hook); already built for muda and egui.
 objc2 = "0.6.5"
+
+[target.'cfg(unix)'.dependencies]
+# Whether an update may replace this copy (src/update/package.rs); already built for most of the above.
+libc = "0.2.191"

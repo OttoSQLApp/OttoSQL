@@ -49,6 +49,62 @@ async fn handshake(var: &str, driver: Driver, expected_server: &str) {
     assert_eq!(wrong.hint.as_deref(), Some("Check the user name and password."), "{wrong:?}");
 }
 
+/// A test whose server isn't named does nothing, and still counts as passed. Where they're all to
+/// run, `OTTOSQL_TEST_SERVERS=all` says so, and this fails when one isn't named: GitHub's Linux
+/// run, and `task servers-test`. The names come from the code itself, so a new database's tests
+/// can't be left out there unnoticed.
+#[test]
+fn every_server_is_named_where_they_re_all_to_run() {
+    /// Those that aren't run there, each with why not.
+    const ELSEWHERE: [(&str, &str); 12] = [
+        ("SERVERS", "asks for this check"),
+        ("SSH", "tests/ssh_tunnel.rs drives Docker itself: task ssh-test"),
+        ("CLICKHOUSE_CLOUD", "an account of OttoSQL's own"),
+        ("CLICKHOUSE_CLOUD_HOST", "the same"),
+        ("NETWORK", "the AI providers' own servers"),
+        ("OLLAMA", "a model of some gigabytes"),
+        ("PG_POOLERS", "PgBouncers set up by hand"),
+        ("MARIADB_PAM", "a server set up by hand, and its twin below"),
+        ("MARIADB_PAM_PLAIN", "with no encryption"),
+        ("TOO_OLD_PG", "a server too old to work with, as are the two below"),
+        ("TOO_OLD_MYSQL", "the same"),
+        ("TOO_OLD_MARIADB", "the same"),
+    ];
+    if std::env::var("OTTOSQL_TEST_SERVERS").as_deref() != Ok("all") {
+        return;
+    }
+    fn read(folder: &std::path::Path, code: &mut String) {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                read(&path, code);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                code.push_str(&std::fs::read_to_string(&path).unwrap());
+            }
+        }
+    }
+    let mut code = String::new();
+    for folder in ["src", "tests"] {
+        read(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(folder), &mut code);
+    }
+    let is_name = |c: char| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_';
+    let asked: std::collections::BTreeSet<&str> = code
+        .split("OTTOSQL_TEST_")
+        .skip(1)
+        .map(|rest| rest.split(|c| !is_name(c)).next().unwrap())
+        .filter(|name| !name.is_empty())
+        .collect();
+    assert!(asked.contains("PG_WRITE") && asked.contains("CLICKHOUSE_OLDEST"), "{asked:?}");
+
+    let missing: Vec<_> = asked
+        .iter()
+        .filter(|name| !ELSEWHERE.iter().any(|(elsewhere, _)| elsewhere == *name))
+        .filter(|name| std::env::var(format!("OTTOSQL_TEST_{name}")).unwrap_or_default().is_empty())
+        .collect();
+    assert!(missing.is_empty(), "not set, each after OTTOSQL_TEST_: {missing:?}");
+    assert_eq!(std::env::var("OTTOSQL_TEST_WRITE").as_deref(), Ok("1"), "most only run with this");
+}
+
 #[tokio::test]
 async fn postgres_handshake() {
     handshake("OTTOSQL_TEST_PG", Driver::Postgres, "PostgreSQL ").await;
@@ -237,9 +293,13 @@ async fn the_server_lists_its_databases() {
 
 /// Picking MySQL for a MariaDB server, or MariaDB for a MySQL one, still works:
 /// the server's version decides what's sent, and the name it goes by. Reading a
-/// table's structure differs between them, so it shows.
+/// table's structure differs between them, so it shows. Makes and drops a table of its own.
 #[tokio::test]
 async fn the_server_not_the_pick_decides() {
+    if std::env::var("OTTOSQL_TEST_WRITE").as_deref() != Ok("1") {
+        eprintln!("OTTOSQL_TEST_WRITE not set; skipping");
+        return;
+    }
     for (var, picked, server) in
         [("OTTOSQL_TEST_MARIADB", Driver::Mysql, "MariaDB"), ("OTTOSQL_TEST_MYSQL", Driver::Mariadb, "MySQL")]
     {
@@ -249,11 +309,29 @@ async fn the_server_not_the_pick_decides() {
         };
         let (session, _) = db::open(&config, Some(password)).await.unwrap_or_else(|f| panic!("{f:?}"));
         assert_eq!(session.server(), server);
+        run_all(
+            &session,
+            &[
+                "DROP TABLE IF EXISTS ottosql_picked",
+                "CREATE TABLE ottosql_picked (id int PRIMARY KEY, n int DEFAULT 5, CHECK (n > 0), KEY by_n (n))",
+            ],
+        )
+        .await;
         let tables = db::browse::tables(&session).await.unwrap_or_else(|f| panic!("{f:?}"));
-        let customers = tables.iter().find(|t| t.table.name == "customers").expect("the customers fixture");
-        db::structure::structure(&session, &customers.table).await.unwrap_or_else(|f| panic!("{f:?}"));
+        let picked = tables.iter().find(|t| t.table.name == "ottosql_picked").expect("the table just made");
+        let read =
+            db::structure::structure(&session, &picked.table).await.unwrap_or_else(|f| panic!("{f:?}"));
+        assert_eq!((read.columns.len(), read.checks.len()), (2, 1), "{}", read.ddl);
+        run_all(&session, &["DROP TABLE ottosql_picked"]).await;
         session.close().await;
     }
+}
+
+/// The tests that read whatever a server has do nothing on an empty one. Where every server's to
+/// be tested (`OTTOSQL_TEST_SERVERS=all`), that fails.
+fn found(count: usize, what: &str) {
+    let all = std::env::var("OTTOSQL_TEST_SERVERS").as_deref() == Ok("all");
+    assert!(count > 0 || !all, "no {what} there to test with");
 }
 
 async fn browse(var: &str, driver: Driver) {
@@ -264,6 +342,7 @@ async fn browse(var: &str, driver: Driver) {
     let (session, _) = db::open(&config, Some(password)).await.unwrap_or_else(|f| panic!("{f:?}"));
     let tables = db::browse::tables(&session).await.unwrap_or_else(|f| panic!("{f:?}"));
     eprintln!("{} tables: {:?}", tables.len(), tables.iter().map(|t| &t.label).take(12).collect::<Vec<_>>());
+    found(tables.iter().filter(|t| not_a_test_table(t)).count(), "tables");
     // Every table can be described and paged; only reads.
     for info in tables.iter().filter(|t| not_a_test_table(t)).take(20) {
         let shape = db::browse::shape(&session, &info.table, info.estimated_rows)
@@ -319,13 +398,13 @@ async fn mariadb_browse() {
     browse("OTTOSQL_TEST_MARIADB", Driver::Mariadb).await;
 }
 
-/// Builds an UPDATE that sets every column of a real row to its current value,
-/// and has PostgreSQL plan it with EXPLAIN, which checks every cast to every
+/// Builds an UPDATE that sets every column of a real row (but those the database
+/// works out) to its current value, and has PostgreSQL plan it with EXPLAIN, which checks every cast to every
 /// column type (arrays, jsonb, enums, timestamps) without running anything.
 #[tokio::test]
 async fn postgres_update_sql_type_checks_without_writing() {
-    use ottosql::db::browse;
     use ottosql::db::write::{self, Assignment, KeyValue};
+    use ottosql::db::{browse, structure};
 
     let Some((config, password)) = config_from_env("OTTOSQL_TEST_PG", Driver::Postgres) else {
         eprintln!("OTTOSQL_TEST_PG not set; skipping");
@@ -339,13 +418,17 @@ async fn postgres_update_sql_type_checks_without_writing() {
         if shape.read_only.is_some() || shape.rows == 0 {
             continue;
         }
+        // The grid doesn't let one the database works out be changed.
+        let s = structure::structure(&session, &info.table).await.unwrap();
+        let worked_out =
+            |name: &str| s.columns.iter().any(|c| c.name == name && c.automatic == Some("generated"));
         let rows = browse::page(&session, &info.table, &shape, 0, 1, None).await.unwrap();
         let (row, key) = (&rows[0], shape.row_key(session.dialect(), &rows[0]).unwrap());
         let set: Vec<Assignment<'_>> = shape
             .columns
             .iter()
             .zip(row.iter())
-            .filter(|(_, value)| !value.as_deref().is_some_and(browse::is_cut))
+            .filter(|(c, value)| !worked_out(&c.name) && !value.as_deref().is_some_and(browse::is_cut))
             .map(|(c, value)| Assignment {
                 column: &c.name,
                 type_name: &c.type_name,
@@ -374,6 +457,7 @@ async fn postgres_update_sql_type_checks_without_writing() {
         checked += 1;
     }
     eprintln!("planned an UPDATE of every column for {checked} tables");
+    found(checked, "rows to update");
     session.close().await;
 }
 
@@ -448,6 +532,7 @@ async fn postgres_insert_and_delete_sql_type_checks_without_writing() {
         }
     }
     eprintln!("planned {checked} INSERTs and DELETEs");
+    found(checked, "rows to insert and delete");
     session.close().await;
 }
 
@@ -977,6 +1062,7 @@ async fn postgres_relations_of_every_table_reads_only() {
         linked += usize::from(n.cards.len() > 1);
     }
     eprintln!("relations of {} tables, {linked} linked to others", tables.len());
+    found(linked, "tables linked to others");
     session.close().await;
 }
 
@@ -1128,61 +1214,71 @@ async fn postgres_queries_return_text_and_point_at_errors() {
     assert_eq!(err.position, Some(sql.find("no_such_table_ottosql").unwrap()));
 }
 
-#[tokio::test]
-async fn mysql_queries_return_text_and_point_at_errors() {
-    let sql = "select id, plan, mrr, tags, avatar from customers order by id limit 2";
-    let Some(result) = run_on("OTTOSQL_TEST_MYSQL", Driver::Mysql, sql).await else {
-        eprintln!("OTTOSQL_TEST_MYSQL not set; skipping");
+/// What MySQL's and MariaDB's own types read as in a query tab, and where an error points. Makes
+/// and drops a table of its own.
+async fn queries_return_text_and_point_at_errors(var: &str) {
+    if std::env::var("OTTOSQL_TEST_WRITE").as_deref() != Ok("1") {
+        eprintln!("OTTOSQL_TEST_WRITE not set; skipping");
+        return;
+    }
+    let driver = mysql_kind(var);
+    let Some((config, password)) = config_from_env(var, driver) else {
+        eprintln!("{var} not set; skipping");
         return;
     };
-    let out = result.unwrap_or_else(|e| panic!("{e:?}"));
-    let row: Vec<Option<&str>> = out.rows[0].iter().map(|v| v.as_deref()).collect();
-    assert_eq!(row, [Some("1"), Some("growth"), Some("79.19"), None, Some("0x00000001")]);
+    let (session, _) = db::open(&config, Some(password)).await.unwrap_or_else(|f| panic!("{f:?}"));
+    run_all(
+        &session,
+        &[
+            "DROP TABLE IF EXISTS ottosql_as_text",
+            "CREATE TABLE ottosql_as_text (id bigint unsigned PRIMARY KEY, plan enum('starter', 'growth') NOT NULL, \
+             mrr decimal(10, 2), tags json, avatar varbinary(16))",
+            "INSERT INTO ottosql_as_text VALUES (1, 'growth', 79.19, NULL, x'00000001')",
+        ],
+    )
+    .await;
+    let run = async |sql: &str| run_on(var, driver, sql).await.unwrap();
+    let texts = |out: &ottosql::db::query::Outcome| -> Vec<Option<String>> {
+        out.rows[0].iter().map(|v| v.as_deref().map(str::to_owned)).collect()
+    };
+    let some = |text: &str| Some(text.to_owned());
+
+    let out = run("select id, plan, mrr, tags, avatar from ottosql_as_text").await.unwrap();
+    assert_eq!(texts(&out), [some("1"), some("growth"), some("79.19"), None, some("0x00000001")]);
+    run_all(&session, &["DROP TABLE ottosql_as_text"]).await;
+    session.close().await;
 
     // Text with a binary collation is text: only the binary character set is binary.
     let sql = "select convert('abc' using utf8mb4) collate utf8mb4_bin, cast('abc' as binary)";
-    let out = run_on("OTTOSQL_TEST_MYSQL", Driver::Mysql, sql).await.unwrap().unwrap();
-    let row: Vec<Option<&str>> = out.rows[0].iter().map(|v| v.as_deref()).collect();
-    assert_eq!(row, [Some("abc"), Some("0x616263")]);
+    let out = run(sql).await.unwrap();
+    assert_eq!(texts(&out), [some("abc"), some("0x616263")]);
     assert_eq!(out.types, ["VARCHAR", "VARBINARY"]);
 
+    // MariaDB's own types arrive marked binary too.
+    if driver == Driver::Mariadb {
+        let sql = "select cast('a1b2c3d4-0000-1111-2222-333344445555' as uuid), cast('::1' as inet6), json_object('a', 1)";
+        let out = run(sql).await.unwrap();
+        assert_eq!(
+            texts(&out),
+            [some("a1b2c3d4-0000-1111-2222-333344445555"), some("::1"), some("{\"a\": 1}")],
+            "{:?}",
+            out.types
+        );
+    }
+
     let sql = "select *\nfrm customers";
-    let err = run_on("OTTOSQL_TEST_MYSQL", Driver::Mysql, sql).await.unwrap().unwrap_err();
+    let err = run(sql).await.unwrap_err();
     assert_eq!(err.position, Some(sql.find("frm").unwrap()), "{err:?}");
 }
 
 #[tokio::test]
+async fn mysql_queries_return_text_and_point_at_errors() {
+    queries_return_text_and_point_at_errors("OTTOSQL_TEST_MYSQL").await;
+}
+
+#[tokio::test]
 async fn mariadb_queries_return_text_and_point_at_errors() {
-    let sql = "select id, plan, mrr, tags, avatar from customers order by id limit 2";
-    let Some(result) = run_on("OTTOSQL_TEST_MARIADB", Driver::Mariadb, sql).await else {
-        eprintln!("OTTOSQL_TEST_MARIADB not set; skipping");
-        return;
-    };
-    let out = result.unwrap_or_else(|e| panic!("{e:?}"));
-    let row: Vec<Option<&str>> = out.rows[0].iter().map(|v| v.as_deref()).collect();
-    assert_eq!(row, [Some("1"), Some("growth"), Some("79.19"), None, Some("0x00000001")]);
-
-    // Text with a binary collation is text: only the binary character set is binary.
-    let sql = "select convert('abc' using utf8mb4) collate utf8mb4_bin, cast('abc' as binary)";
-    let out = run_on("OTTOSQL_TEST_MARIADB", Driver::Mariadb, sql).await.unwrap().unwrap();
-    let row: Vec<Option<&str>> = out.rows[0].iter().map(|v| v.as_deref()).collect();
-    assert_eq!(row, [Some("abc"), Some("0x616263")]);
-    assert_eq!(out.types, ["VARCHAR", "VARBINARY"]);
-
-    // MariaDB's own types arrive marked binary too.
-    let sql = "select cast('a1b2c3d4-0000-1111-2222-333344445555' as uuid), cast('::1' as inet6), json_object('a', 1)";
-    let out = run_on("OTTOSQL_TEST_MARIADB", Driver::Mariadb, sql).await.unwrap().unwrap();
-    let row: Vec<Option<&str>> = out.rows[0].iter().map(|v| v.as_deref()).collect();
-    assert_eq!(
-        row,
-        [Some("a1b2c3d4-0000-1111-2222-333344445555"), Some("::1"), Some("{\"a\": 1}")],
-        "{:?}",
-        out.types
-    );
-
-    let sql = "select *\nfrm customers";
-    let err = run_on("OTTOSQL_TEST_MARIADB", Driver::Mariadb, sql).await.unwrap().unwrap_err();
-    assert_eq!(err.position, Some(sql.find("frm").unwrap()), "{err:?}");
+    queries_return_text_and_point_at_errors("OTTOSQL_TEST_MARIADB").await;
 }
 
 /// The row limit is added to the SQL, and each server accepts it: a query
@@ -1224,7 +1320,9 @@ async fn structures(var: &str, driver: Driver) {
         return;
     };
     let (session, _) = db::open(&config, Some(password)).await.unwrap_or_else(|f| panic!("{f:?}"));
-    for info in db::browse::tables(&session).await.unwrap().iter().filter(|t| not_a_test_table(t)).take(40) {
+    let tables = db::browse::tables(&session).await.unwrap();
+    found(tables.iter().filter(|t| not_a_test_table(t)).count(), "tables");
+    for info in tables.iter().filter(|t| not_a_test_table(t)).take(40) {
         let s = structure(&session, &info.table).await.unwrap_or_else(|f| panic!("{}: {f:?}", info.label));
         assert_eq!(s.ddl.lines().count(), s.lines.len(), "{}", info.label);
         eprintln!(
@@ -3728,6 +3826,7 @@ async fn reads_every_routine(var: &str, driver: Driver) {
         count(Kind::Procedure),
         count(Kind::Sequence)
     );
+    found(read, "functions or procedures");
     session.close().await;
 }
 

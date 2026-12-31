@@ -44,8 +44,10 @@ sign-off. To add one to commits you've already made, then update the pull reques
 
 - [Build from source](README.md#build-from-source) and run the tests with `cargo test`.
 - Before you push, run `cargo fmt` and `cargo clippy --all-targets -- -D warnings`. CI runs both,
-  then the tests on macOS, Windows and Linux, and a pull request is merged once they pass. CI uses
-  the latest stable Rust: if its clippy finds something yours doesn't, run `rustup update`.
+  then the tests on macOS, Windows and Linux, and a pull request is merged once they pass. The Linux
+  run has database servers too: for a change to what's sent to one, run those tests yourself first
+  ([Tests](README.md#tests) says how). CI uses the latest stable Rust: if its clippy finds something
+  yours doesn't, run `rustup update`.
 - Add or change tests for what you change. Most tests drive the app as a person would, through what
   a screen reader sees; `tests/` has plenty to copy from.
 - A new dependency must be under a licence `scripts/notices/about.toml` accepts, as the release

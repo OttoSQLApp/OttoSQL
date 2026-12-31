@@ -3,6 +3,7 @@
 # OttoSQL works with. Each answers in the clear and over TLS, with a certificate of our own.
 #
 #   scripts/clickhouse-test-env.sh up <folder>   makes the certificate in <folder> and starts both
+#   scripts/clickhouse-test-env.sh env <folder>  prints the variables that name them to the tests
 #   scripts/clickhouse-test-env.sh down          stops and removes both, with what's in them
 #
 # `task clickhouse-up`, `task clickhouse-test` and `task clickhouse-down` do all this, in
@@ -55,6 +56,7 @@ up() {
     </openSSL>
 </clickhouse>
 XML
+    "$(dirname "$0")/fetch-images.sh" "clickhouse/clickhouse-server:$NEW" "clickhouse/clickhouse-server:$OLD"
     down
     start dbsql-clickhouse "$NEW" 8123 8443 9000
     start dbsql-clickhouse26 "$OLD" 8124 8444 9001
@@ -72,14 +74,21 @@ Ready: user root, password dbsql-test, database dbsql_test
   $NEW at 127.0.0.1:8123, or 8443 with TLS
   $OLD at 127.0.0.1:8124, or 8444 with TLS
 For the tests:
-  OTTOSQL_TEST_CLICKHOUSE=root:dbsql-test@127.0.0.1:8123/dbsql_test
-  OTTOSQL_TEST_CLICKHOUSE_OLDEST=root:dbsql-test@127.0.0.1:8124/dbsql_test
-  OTTOSQL_TEST_CLICKHOUSE_TLS=$certs
 READY
+    env_lines "$certs" | sed 's/^/  /'
+}
+
+env_lines() {
+    cat <<VARS
+OTTOSQL_TEST_CLICKHOUSE=root:dbsql-test@127.0.0.1:8123/dbsql_test
+OTTOSQL_TEST_CLICKHOUSE_OLDEST=root:dbsql-test@127.0.0.1:8124/dbsql_test
+OTTOSQL_TEST_CLICKHOUSE_TLS=$1
+VARS
 }
 
 case "${1:-}" in
     up) up "${2:?which folder for the certificate?}" ;;
+    env) env_lines "${2:?which folder is the certificate in?}" ;;
     down) down ;;
-    *) echo "usage: $0 up <folder> | down" >&2; exit 2 ;;
+    *) echo "usage: $0 up <folder> | env <folder> | down" >&2; exit 2 ;;
 esac

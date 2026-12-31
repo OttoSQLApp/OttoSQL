@@ -681,6 +681,8 @@ pub enum Icon {
     Clock,
     /// An arrow into a bar: put it in at the cursor.
     Insert,
+    /// An arrow down into a tray: a new version (Settings → Updates).
+    Download,
 }
 
 /// Each database's mark, after the animal or object its project uses. Marks
@@ -966,6 +968,14 @@ impl Icon {
                 painter.line_segment([at(4.0, 12.0), at(15.0, 12.0)], stroke);
                 painter.add(egui::Shape::line(vec![at(11.0, 8.0), at(15.0, 12.0), at(11.0, 16.0)], stroke));
                 painter.line_segment([at(19.0, 6.0), at(19.0, 18.0)], stroke);
+            }
+            Icon::Download => {
+                painter.line_segment([at(12.0, 4.0), at(12.0, 15.0)], stroke);
+                painter.add(egui::Shape::line(vec![at(7.5, 10.5), at(12.0, 15.0), at(16.5, 10.5)], stroke));
+                painter.add(egui::Shape::line(
+                    vec![at(4.5, 15.5), at(4.5, 19.5), at(19.5, 19.5), at(19.5, 15.5)],
+                    stroke,
+                ));
             }
             Icon::Lock => {
                 // The shackle over the body, and the keyhole.

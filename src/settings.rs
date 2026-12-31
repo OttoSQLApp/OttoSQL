@@ -363,6 +363,7 @@ struct SettingsFile {
     row_side_by_side: bool,
     startup: Startup,
     history: HistorySettings,
+    updates: Updating,
 }
 
 fn side_by_side() -> bool {
@@ -391,6 +392,7 @@ pub struct Settings {
     pub row_side_by_side: bool,
     pub startup: Startup,
     pub history: HistorySettings,
+    pub updates: Updating,
 }
 
 /// What history keeps for one environment (QRY-15).
@@ -534,6 +536,36 @@ impl Default for Startup {
     }
 }
 
+/// New versions of OttoSQL (src/update): whether it looks for them, and what it does with one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Updating {
+    /// Check once a day. Off, only Check now does.
+    pub check: bool,
+    /// Download a new version and put it in as OttoSQL quits, rather than say
+    /// it's out and wait for Download. Kept while `check` is off.
+    pub automatic: bool,
+}
+
+impl Default for Updating {
+    fn default() -> Self {
+        Self { check: true, automatic: true }
+    }
+}
+
+fn updating_id() -> egui::Id {
+    egui::Id::unique("ottosql-updating")
+}
+
+/// What's done about new versions, as last set.
+pub fn updating(ctx: &egui::Context) -> Updating {
+    ctx.data(|d| d.get_temp::<Updating>(updating_id())).unwrap_or_default()
+}
+
+pub fn set_updating(ctx: &egui::Context, updating: Updating) {
+    ctx.data_mut(|d| d.insert_temp(updating_id(), updating));
+}
+
 impl Settings {
     pub fn in_memory() -> Self {
         Self {
@@ -550,6 +582,7 @@ impl Settings {
             row_side_by_side: true,
             startup: Startup::default(),
             history: HistorySettings::default(),
+            updates: Updating::default(),
         }
     }
 
@@ -583,6 +616,7 @@ impl Settings {
                 settings.row_side_by_side = file.row_side_by_side;
                 settings.startup = file.startup;
                 settings.history = file.history;
+                settings.updates = file.updates;
                 settings.table.size = clamp_size(settings.table.size, TableText::SIZES);
                 settings.editor.size = clamp_size(settings.editor.size, EditorText::SIZES);
                 settings.table.weight = settings.table.weight.clamp(*WEIGHTS.start(), *WEIGHTS.end());
@@ -623,6 +657,7 @@ impl Settings {
             row_side_by_side: self.row_side_by_side,
             startup: self.startup,
             history: self.history,
+            updates: self.updates,
         };
         let json = serde_json::to_string_pretty(&file).map_err(io::Error::other)?;
         let tmp = path.with_extension("json.tmp");
@@ -722,6 +757,27 @@ mod tests {
         settings.startup.reopen = false;
         settings.save().unwrap();
         assert!(!Settings::load(path).0.startup.reopen);
+    }
+
+    /// Checking, and putting new versions in by itself, unless told not to: with
+    /// no file, one from before updates, and one that has only one of the two.
+    #[test]
+    fn new_versions_are_looked_for_and_put_in_unless_told_not_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = Settings::beside(&dir.path().join("connections.json"));
+        let on = Updating { check: true, automatic: true };
+        assert_eq!(Settings::in_memory().updates, on);
+        assert_eq!(Settings::load(path.clone()).0.updates, on);
+        fs::write(&path, r#"{ "structure_tabs": true }"#).unwrap();
+        assert_eq!(Settings::load(path.clone()).0.updates, on);
+        fs::write(&path, r#"{ "updates": { "automatic": false } }"#).unwrap();
+        let (mut settings, _) = Settings::load(path.clone());
+        assert_eq!(settings.updates, Updating { check: true, automatic: false });
+
+        // What to do with one is kept while it doesn't look for any.
+        settings.updates.check = false;
+        settings.save().unwrap();
+        assert_eq!(Settings::load(path).0.updates, Updating { check: false, automatic: false });
     }
 
     #[test]

@@ -29,6 +29,7 @@ pub mod sample;
 pub mod secrets;
 pub mod settings;
 pub mod theme;
+pub mod update;
 pub mod vault;
 pub mod widgets;
 pub mod workspace;

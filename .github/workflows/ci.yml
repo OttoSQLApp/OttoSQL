@@ -1,6 +1,8 @@
 # Checks every push to main and every pull request: formatting and clippy once, then the tests on
-# macOS, Windows and Linux. The tests need no database servers (those that do skip themselves
-# unless OTTOSQL_TEST_* is set) and no GPU (only renders draw, and only with OTTOSQL_RENDER_DIR).
+# macOS, Windows and Linux. The tests that need a database server run on Linux, on PostgreSQL,
+# MySQL, MariaDB and two versions of ClickHouse in Docker; on the other two they do nothing, as
+# OTTOSQL_TEST_* isn't set there. None need a GPU (only renders draw, and only with
+# OTTOSQL_RENDER_DIR).
 name: CI
 
 on:
@@ -75,6 +77,29 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+      - name: Build the tests
+        run: cargo test --locked --no-run
+      # OTTOSQL_TEST_SERVERS=all: a test fails when one of them isn't named, or has nothing in it to
+      # read, as those that need it would pass without testing anything.
+      - name: Database servers
+        if: runner.os == 'Linux'
+        run: |
+          scripts/database-test-env.sh up & databases=$!
+          scripts/clickhouse-test-env.sh up "$RUNNER_TEMP/clickhouse"
+          wait "$databases"
+          {
+            echo OTTOSQL_TEST_SERVERS=all
+            scripts/database-test-env.sh env
+            scripts/clickhouse-test-env.sh env "$RUNNER_TEMP/clickhouse"
+          } >> "$GITHUB_ENV"
       # --no-fail-fast: every failing test file shows, not only the first.
       - name: Tests
         run: cargo test --locked --no-fail-fast
+      - name: What the servers said
+        if: failure() && runner.os == 'Linux'
+        run: |
+          for server in $(docker ps --all --format '{{.Names}}'); do
+            echo "::group::$server"
+            docker logs --tail 60 "$server" 2>&1
+            echo "::endgroup::"
+          done
