@@ -393,6 +393,21 @@ async fn many_can_be_asked_at_once() {
 
 // ---- TLS ------------------------------------------------------------------------------
 
+/// What's said of TLS with a port that has none. The server takes the greeting for a question, and
+/// nearly always refuses it at once. Its bytes are random though, and about one in 100 looks enough
+/// like a question for the server to wait for the rest (31 Dec 2026): another is sent then.
+async fn refused_for_tls(to: &Address, trusts: &RootCertStore) -> Failure {
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        let to = Address { tls: Tls::On, ..to.clone() };
+        let failure = Server::open(to, trusts.clone()).await.err().unwrap();
+        if tries == 3 || !failure.message.starts_with("No response from ") {
+            return failure;
+        }
+    }
+}
+
 #[tokio::test]
 async fn it_connects_with_tls_and_says_what_s_wrong_when_it_can_t() {
     let Some(folder) = std::env::var_os("OTTOSQL_TEST_CLICKHOUSE_TLS").map(PathBuf::from) else {
@@ -413,8 +428,7 @@ async fn it_connects_with_tls_and_says_what_s_wrong_when_it_can_t() {
         // Certificates this computer trusts, and it isn't one of them.
         let failure = Server::open(secure.clone(), super::super::way::trusted().await).await.err().unwrap();
         assert_eq!(failure.message, "The certificate of localhost isn't trusted");
-        let failure =
-            Server::open(Address { tls: Tls::On, ..clear.clone() }, trusts.clone()).await.err().unwrap();
+        let failure = refused_for_tls(&clear, &trusts).await;
         assert_eq!(failure.message, format!("{} doesn't use TLS", at(&clear)));
         assert_eq!(failure.hint.as_deref(), Some("Turn TLS off, or try port 8443."));
         let (message, hint) = refused(Address { tls: Tls::Off, ..secure.clone() }).await;

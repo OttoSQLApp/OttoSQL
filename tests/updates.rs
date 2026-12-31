@@ -672,19 +672,21 @@ fn after_an_update_its_first_launch_says_so_and_whats_new() {
     assert_eq!(versions(&updates), ["0.2.0", "0.1.1", "0.1.0"], "every version it skips, from the release");
     assert_eq!(updates.whats_new()[0].day.as_deref(), Some("12 January 2027"));
 
+    // To the version being built, as the changelog it was built with has that one.
+    let this = env!("CARGO_PKG_VERSION");
     let kit = Kit::new();
     kit.launch("0.0.9");
-    let updated = kit.launch("0.1.0");
+    let updated = kit.launch(this);
     kit.settle(&updated, OFF);
     let notice = updated.notice(OFF).unwrap();
     assert_eq!(
-        (notice.word.as_str(), notice.title.as_str()),
-        ("Updated to 0.1.0", "Updated to OttoSQL 0.1.0")
+        (notice.word, notice.title),
+        (format!("Updated to {this}"), format!("Updated to OttoSQL {this}"))
     );
     assert_eq!((notice.text.as_str(), notice.acts), ("", vec![Act::WhatsNew]));
-    assert_eq!(versions(&updated), ["0.1.0"], "from the changelog it was built with");
+    assert_eq!(versions(&updated)[0], this, "from the changelog it was built with");
     // Once.
-    assert_eq!(kit.launch("0.1.0").notice(OFF), None);
+    assert_eq!(kit.launch(this).notice(OFF), None);
     // Going back to an older one by hand isn't an update.
     assert_eq!(kit.launch("0.0.9").notice(OFF), None);
 }
