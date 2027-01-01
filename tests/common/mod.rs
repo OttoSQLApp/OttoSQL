@@ -9,6 +9,7 @@ pub mod updates;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::mpsc::{Sender, channel};
 use std::time::{Duration, Instant};
 
 use egui::os::OperatingSystem;
@@ -566,8 +567,59 @@ pub fn workspace_with(
     scale: f32,
     size: egui::Vec2,
 ) -> WorkspaceApp {
-    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    window(config, password, theme, scale, size, |_| ()).0
+}
+
+/// Keeps a window from hearing anything of its server, until it's dropped.
+pub struct HeldBack {
+    _workers: [Sender<()>; WORKERS],
+}
+
+impl HeldBack {
+    /// All that's asked of the server runs on these workers, and each is kept busy.
+    fn on(runtime: &tokio::runtime::Runtime) -> Self {
+        let (busy, all_busy) = channel();
+        let _workers = std::array::from_fn(|_| {
+            let (held, go) = channel::<()>();
+            let busy = busy.clone();
+            runtime.spawn(async move {
+                busy.send(()).unwrap();
+                let _ = go.recv();
+            });
+            held
+        });
+        for _ in 0..WORKERS {
+            all_busy.recv_timeout(Duration::from_secs(10)).expect("each worker is kept busy");
+        }
+        Self { _workers }
+    }
+}
+
+/// The same, and nothing it asks the server for comes until what's given with it is dropped: as
+/// on a slow server, but every time.
+pub fn workspace_held_back(
+    config: ConnectionConfig,
+    password: Option<String>,
+    size: egui::Vec2,
+) -> (WorkspaceApp, HeldBack) {
+    window(config, password, Theme::Light, 1.0, size, HeldBack::on)
+}
+
+const WORKERS: usize = 2;
+
+/// A window on a connection, and what `first` made of its runtime before it asked for anything.
+fn window<T>(
+    config: ConnectionConfig,
+    password: Option<String>,
+    theme: Theme,
+    scale: f32,
+    size: egui::Vec2,
+    first: impl FnOnce(&tokio::runtime::Runtime) -> T,
+) -> (WorkspaceApp, T) {
+    let runtime =
+        tokio::runtime::Builder::new_multi_thread().worker_threads(WORKERS).enable_all().build().unwrap();
     let (session, _) = runtime.block_on(ottosql::db::open(&config, password)).unwrap();
+    let first = first(&runtime);
     let state = Standalone { runtime, config, session: Some(session), workspace: None, actions: Vec::new() };
     let mut harness = Harness::builder()
         .with_size(size)
@@ -598,7 +650,7 @@ pub fn workspace_with(
         );
     harness.ctx.set_theme(ThemePreference::from(theme));
     harness.run_ok();
-    harness
+    (harness, first)
 }
 
 /// The first column of the first row `sql` returns from the SQLite file, as text.

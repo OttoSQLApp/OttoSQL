@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use egui::{Event, Galley, Key, Modifiers, Role, Shape, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
-use ottosql::editor::{Link, Run, SchemaIndex, SqlEditor, Target, sql::Dialect};
+use ottosql::editor::{Link, Routine, Run, SchemaIndex, SqlEditor, Target, sql::Dialect};
 use ottosql::settings::InterfaceText;
 use ottosql::theme::Palette;
 
@@ -365,6 +365,8 @@ fn enter_after_a_whole_word_is_a_new_line() {
         "select * from orders order by ID",
         // Names being given.
         "select * from orders o",
+        "select * from orders us",
+        "select * from orders gr",
         "select * from orders as o",
         "select * from orders join customers c",
         "select * from (select id from orders where id = 1) o",
@@ -395,6 +397,68 @@ fn enter_still_takes_what_a_word_begins() {
     ] {
         assert_eq!(entered(typed), gives, "{typed}");
     }
+}
+
+/// Right after a table, what's typed may be its alias: `where` and the rest are in the list with
+/// none of them chosen, so Enter is a new line, and Tab or the arrows take one.
+#[test]
+fn a_word_right_after_a_table_is_only_taken_when_it_s_asked_for() {
+    let chosen = |app: &Harness<'static, EditorApp>| {
+        let mut all = app.query_all_by_role(Role::ListBoxOption);
+        all.any(|n| n.accesskit_node().toggled() == Some(egui::accesskit::Toggled::True))
+    };
+    for (typed, first, second) in [
+        ("select * from orders w", "where", "window"),
+        ("select * from orders wh", "where", "where"),
+        ("SELECT * FROM orders O", "ORDER", "OFFSET"),
+        ("select * from orders or", "order", "order"),
+        ("select * from orders join customers o", "on", "order"),
+        ("update orders s", "set", "set"),
+        ("delete from orders w", "where", "where"),
+    ] {
+        let table = &typed[..typed.rfind(' ').unwrap()];
+        for asked in [false, true] {
+            let pressed = |keys: &[Key]| {
+                let mut app = lookalikes();
+                type_text(&mut app, typed);
+                if asked {
+                    ctrl_space(&mut app);
+                }
+                assert_eq!(offered(&app)[0], first, "{typed}");
+                assert!(!chosen(&app), "{typed}");
+                for key in keys {
+                    app.key_press(*key);
+                    app.run_ok();
+                }
+                app.state().editor.text.clone()
+            };
+            assert_eq!(pressed(&[Key::Enter]), format!("{typed}\n"));
+            assert_eq!(pressed(&[Key::Tab]), format!("{table} {first}"));
+            assert_eq!(pressed(&[Key::ArrowDown, Key::Enter]), format!("{table} {first}"));
+            assert_eq!(pressed(&[Key::ArrowDown, Key::ArrowDown, Key::Enter]), format!("{table} {second}"));
+            assert_eq!(pressed(&[Key::Escape, Key::Enter]), format!("{typed}\n"));
+        }
+    }
+    // One moved to stays the choice as more of it is typed.
+    let mut app = lookalikes();
+    type_text(&mut app, "select * from orders w");
+    app.key_press(Key::ArrowDown);
+    app.run_ok();
+    type_text(&mut app, "h");
+    assert!(chosen(&app));
+    app.key_press(Key::Enter);
+    app.run_ok();
+    assert_eq!(app.state().editor.text, "select * from orders where");
+    // An alias typed and gone on from: the list goes with its word.
+    let mut app = lookalikes();
+    type_text(&mut app, "select * from orders o");
+    assert!(app.state().editor.is_offering());
+    type_text(&mut app, " ");
+    assert!(!app.state().editor.is_offering());
+    type_text(&mut app, "wh");
+    app.key_press(Key::Enter);
+    app.run_ok();
+    assert_eq!(app.state().editor.text, "select * from orders o where", "after the alias it's chosen");
 }
 
 /// Longer names are still in the list, under the whole word, and Tab leaves it too.
@@ -450,6 +514,190 @@ fn columns_that_arrive_late_open_the_list() {
         .set_columns("plans", vec![("seats".into(), "integer".into()), ("name".into(), "text".into())]);
     app.run_ok();
     assert_eq!(offered(&app), ["seats", "name"]);
+}
+
+fn function(schema: &str, name: &str, procedure: bool) -> Routine {
+    let label = if schema == "public" { name.to_owned() } else { format!("{schema}.{name}") };
+    Routine { label, schema: schema.into(), name: name.into(), procedure }
+}
+
+/// The database's own functions are read as it's connected to. One typed before they've come is
+/// offered once they do (until 2027-01-01 it took another letter; found as a server was slow to
+/// say what it has).
+#[test]
+fn functions_that_arrive_late_open_the_list() {
+    let all = || {
+        vec![
+            function("public", "zzprice", false),
+            function("billing", "zznet", false),
+            function("billing", "zzclose", true),
+        ]
+    };
+    for (typed, comes) in [
+        ("select zzpr", "zzprice()"),
+        ("select * from orders where zzpr", "zzprice()"),
+        ("select billing.zz", "zznet()"),
+        ("call zzclo", "billing.zzclose()"),
+    ] {
+        let mut app = editor_app("", Dialect::Postgres);
+        let schemas = vec![("billing".into(), "invoices".into())];
+        app.state_mut().schema = SchemaIndex::new(vec!["orders".into()]).with_schemas(schemas);
+        app.state_mut().schema.suppose_columns(vec![("orders".into(), vec![("id".into(), "int".into())])]);
+        app.state_mut().schema.set_columns("orders", vec![("id".into(), "int".into())]);
+        focus_at(&mut app, 0);
+        type_text(&mut app, typed);
+        assert_eq!(offered(&app), [""; 0], "{typed}: they aren't read yet");
+        // Something else that comes first doesn't end the wait.
+        app.state_mut().schema.set_temporary(vec!["create temp table t (id int)".into()]);
+        app.run_ok();
+        assert_eq!(offered(&app), [""; 0], "{typed}");
+        app.state_mut().schema.set_routines(all());
+        app.run_ok();
+        assert_eq!(offered(&app), [comes], "{typed}");
+        app.key_press(Key::Enter);
+        app.run_ok();
+        let text = app.state().editor.text.clone();
+        assert!(text.ends_with(comes) && !app.state().editor.is_offering(), "{text}");
+    }
+}
+
+/// The same of the tables, which are read then too, in whichever order the two lists come.
+#[test]
+fn tables_that_arrive_late_open_the_list() {
+    let tables = |app: &mut Harness<'static, EditorApp>| {
+        let names = vec!["orders".into(), "billing.invoices".into()];
+        let named = vec![("public".into(), "orders".into()), ("billing".into(), "invoices".into())];
+        app.state_mut().schema.replace_tables(names, named);
+        app.run_ok();
+    };
+    let functions = |app: &mut Harness<'static, EditorApp>| {
+        app.state_mut().schema.set_routines(vec![function("billing", "zznet", false)]);
+        app.run_ok();
+    };
+    for (typed, comes) in [
+        ("select * from ord", vec!["orders"]),
+        ("select * from ", vec!["orders", "billing.invoices"]),
+        ("update ord", vec!["orders"]),
+        ("select * from billing.inv", vec!["invoices"]),
+        ("select * from orders wh", vec!["where"]),
+        // A schema's own function: it takes both to know it.
+        ("select billing.zz", vec!["zznet()"]),
+        ("select yyy", vec![]),
+    ] {
+        for tables_first in [true, false] {
+            let mut app = editor_app("", Dialect::Postgres);
+            app.state_mut().schema = SchemaIndex::default();
+            focus_at(&mut app, 0);
+            type_text(&mut app, typed);
+            assert_eq!(offered(&app), [""; 0], "{typed}: nothing's read yet");
+            if tables_first {
+                tables(&mut app);
+                functions(&mut app);
+            } else {
+                functions(&mut app);
+                tables(&mut app);
+            }
+            assert_eq!(offered(&app), comes, "{typed}, tables first: {tables_first}");
+        }
+    }
+}
+
+/// A table typed before the list of them has come: its columns are asked for once it has, and
+/// offered once they've come too.
+#[test]
+fn columns_of_a_table_that_arrives_late_open_the_list() {
+    let mut app = editor_app("", Dialect::Postgres);
+    app.state_mut().schema = SchemaIndex::default();
+    focus_at(&mut app, 0);
+    type_text(&mut app, "select * from orders o where o.");
+    assert!(app.state().asked.is_empty(), "nothing says it's a table");
+    app.state_mut().schema.replace_tables(vec!["orders".into()], Vec::new());
+    app.run_ok();
+    assert_eq!(app.state().asked, ["orders"]);
+    assert!(!app.state().editor.is_offering());
+    app.state_mut().schema.set_columns("orders", vec![("total".into(), "numeric".into())]);
+    app.run_ok();
+    assert_eq!(offered(&app), ["total"]);
+}
+
+/// What comes late opens a list for the word it was typed in, and over no other: not where the
+/// cursor went since, nor once the query's run.
+#[test]
+fn what_arrives_late_opens_no_list_elsewhere() {
+    let all = |schema: &mut SchemaIndex| {
+        schema.replace_tables(vec!["orders".into()], Vec::new());
+        schema.set_routines(vec![function("public", "zzprice", false)]);
+        schema.set_columns("orders", vec![("id".into(), "int".into()), ("zzsum".into(), "int".into())]);
+    };
+    let text = "sel id from orders where zz";
+    let open = ["zzsum", "zzprice()"];
+    type Since = fn(&mut Harness<'static, EditorApp>);
+    let since: [(&str, Since, &[&str]); 7] = [
+        ("nothing", |_| (), &open),
+        (
+            "left and back in the word",
+            |app| {
+                app.key_press(Key::ArrowLeft);
+                app.run_ok();
+                app.key_press(Key::ArrowRight);
+            },
+            &open,
+        ),
+        (
+            "out of the word, and back",
+            |app| {
+                app.key_press_modifiers(Modifiers::ALT, Key::ArrowLeft);
+                app.run_ok();
+                app.key_press(Key::ArrowLeft);
+                app.run_ok();
+                app.key_press(Key::ArrowRight);
+                app.run_ok();
+                app.key_press_modifiers(Modifiers::ALT, Key::ArrowRight);
+            },
+            &[],
+        ),
+        ("into a word that has more", |app| app.state_mut().editor.place_cursor(3), &[]),
+        ("run", |app| app.key_press_modifiers(Modifiers::COMMAND, Key::Enter), &[]),
+        ("a new line", |app| app.key_press(Key::Enter), &[]),
+        (
+            "rewritten",
+            |app| {
+                let (ctx, end) = (app.ctx.clone(), app.state().editor.text.len());
+                app.state_mut().editor.replace(&ctx, end - 2..end, "zz");
+            },
+            &[],
+        ),
+    ];
+    for (what, since, comes) in since {
+        let mut app = editor_app("", Dialect::Postgres);
+        app.state_mut().schema = SchemaIndex::default();
+        focus_at(&mut app, 0);
+        type_text(&mut app, text);
+        assert_eq!(offered(&app), [""; 0], "{what}");
+        since(&mut app);
+        app.run_ok();
+        all(&mut app.state_mut().schema);
+        app.run_ok();
+        assert_eq!(offered(&app), comes, "{what}");
+    }
+}
+
+/// They come, and there's nothing of them to offer: no list opens over what's being written.
+#[test]
+fn functions_that_arrive_late_open_nothing_they_aren_t_in() {
+    for typed in ["select zzpr ", "select zzpr, ", "select * from zzpr", "select yyy", "select 'zzpr", ""] {
+        for come in [vec![function("public", "zzprice", false)], Vec::new()] {
+            let mut app = editor_app("", Dialect::Postgres);
+            focus_at(&mut app, 0);
+            type_text(&mut app, typed);
+            app.key_press(Key::Escape);
+            app.run_ok();
+            app.state_mut().schema.set_routines(come);
+            app.run_ok();
+            assert_eq!(offered(&app), [""; 0], "{typed:?}");
+            assert_eq!(app.state().editor.text, typed);
+        }
+    }
 }
 
 #[test]

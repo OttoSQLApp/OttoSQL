@@ -446,7 +446,7 @@ fn the_tables_come_by_themselves_where_one_is_due() {
             "select 1; select * from |; select 2",
         ] {
             let offer = look(text, false, d).0.unwrap_or_else(|| panic!("{d:?}: nothing for {text}"));
-            assert!(offer.unasked && !offer.whole, "{d:?} {text}: Enter is still a new line");
+            assert!(offer.unchosen && !offer.whole, "{d:?} {text}: Enter is still a new line");
             let at = text.find('|').unwrap();
             assert_eq!(offer.replace, at..at, "{d:?}: {text}");
             assert!(

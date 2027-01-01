@@ -66,11 +66,10 @@ pub struct SqlEditor {
     /// The coloured, laid-out text, reused until the text, theme or font changes.
     laid_out: Option<LaidOut>,
     offer: Option<OpenOffer>,
-    /// Typing or Ctrl+Space found nothing to offer while the statement's
-    /// columns were still being fetched: the schema's version then, and
-    /// whether it was Ctrl+Space. The offer is looked for again when they
-    /// come (found 2026-11-14: `o.` typed early showed nothing, ever).
-    waiting: Option<(u64, bool)>,
+    /// The statement's columns (since 2026-11-14: `o.` typed early showed
+    /// nothing, ever), or the database's tables or own functions (since
+    /// 2027-01-01), were still being fetched, at this version of the schema.
+    waiting: Option<Waiting<u64>>,
     /// Where to put the cursor on the next frame, as a char index.
     move_cursor: Option<usize>,
     /// What to select on the next frame, as char indexes.
@@ -124,6 +123,29 @@ struct OpenOffer {
     forced: bool,
     /// The schema's version it was made from.
     version: u64,
+}
+
+/// Typing or Ctrl+Space found nothing to offer, with more still being read. It's looked for again
+/// as that comes, while the cursor's still in that word: in another, a list would open over what
+/// nobody typed (it did until 2027-01-01).
+#[derive(Clone, Copy)]
+struct Waiting<T> {
+    /// Asked for with Ctrl+Space.
+    forced: bool,
+    /// Where its word begins.
+    word: usize,
+    /// What had been read then.
+    had: T,
+}
+
+impl<T> Waiting<T> {
+    fn new(text: &str, cursor: usize, forced: bool, had: T) -> Self {
+        Self { forced, word: complete::word_at(text, cursor).start, had }
+    }
+
+    fn is_for(&self, text: &str, cursor: usize) -> bool {
+        self.word == complete::word_at(text, cursor).start
+    }
 }
 
 #[derive(Default)]
@@ -206,7 +228,7 @@ impl SqlEditor {
         TextEdit::store_state(ctx, self.id, state);
         self.text.replace_range(range, with);
         self.select = Some((start, start + with.chars().count()));
-        self.offer = None;
+        (self.offer, self.waiting) = (None, None);
         self.outline = None;
         self.marker = None;
         self.kept = None;
@@ -384,17 +406,18 @@ impl SqlEditor {
 
         if run.is_some() {
             output.run = run;
-            self.offer = None;
+            (self.offer, self.waiting) = (None, None);
         }
 
         // What to offer: refreshed as the text changes, closed when the cursor
-        // leaves the word, and looked for again when columns it waited on come.
+        // leaves the word, and looked for again when what it waited on comes.
         let typed = ui.input(|i| i.events.iter().any(|e| matches!(e, Event::Text(_) | Event::Paste(_))));
-        let arrived = self.waiting.is_some_and(|(seen, _)| seen != schema.version());
         if let Some(cursor) = cursor_byte.filter(|_| edit.response.has_focus()) {
-            if edit.response.changed() || forced || self.offer.is_some() || arrived {
+            self.waiting = self.waiting.filter(|waiting| waiting.is_for(&self.text, cursor));
+            let arrived = self.waiting.filter(|waiting| waiting.had != schema.version());
+            if edit.response.changed() || forced || self.offer.is_some() || arrived.is_some() {
                 let kept = self.offer.as_ref().is_some_and(|o| o.forced);
-                let ask = forced || kept || (arrived && self.waiting.is_some_and(|(_, forced)| forced));
+                let ask = forced || kept || arrived.is_some_and(|waiting| waiting.forced);
                 let (offer, needs) = complete::suggest(&self.text, cursor, schema, ask, self.dialect);
                 let waits = needs.any();
                 output.needs = needs;
@@ -404,7 +427,7 @@ impl SqlEditor {
                 let outdated = self.offer.as_ref().is_some_and(|o| o.version != schema.version());
                 // Typed, asked for, or columns came: a fresh look. Otherwise an
                 // open offer only follows the cursor within its word.
-                let looked = typed || forced || arrived;
+                let looked = typed || forced || arrived.is_some();
                 // Open, and the cursor moved out of its word with nothing typed: closed.
                 let same_word = |offer: &Offer| {
                     self.offer.as_ref().is_some_and(|o| o.offer.replace.start == offer.replace.start)
@@ -417,17 +440,17 @@ impl SqlEditor {
                         let selected = self
                             .offer
                             .as_ref()
-                            .filter(|o| o.offer.unasked || o.selected.is_some_and(|at| at > 0))
+                            .filter(|o| o.offer.unchosen || o.selected.is_some_and(|at| at > 0))
                             .and_then(|o| o.offer.items.get(o.selected?))
                             .and_then(|s| offer.items.iter().position(|i| i == s))
-                            .or((!offer.unasked).then_some(0));
+                            .or((!offer.unchosen).then_some(0));
                         let version = schema.version();
                         Some(OpenOffer { offer, selected, forced: ask, version })
                     }
                     _ => None,
                 };
                 self.waiting = (self.offer.is_none() && waits && (looked || outdated))
-                    .then_some((schema.version(), ask));
+                    .then(|| Waiting::new(&self.text, cursor, ask, schema.version()));
             }
         } else {
             // A click on the list takes the keyboard from the editor before the list knows of it.
@@ -593,8 +616,9 @@ fn statement_lines(text: &str, outline: &sql::Outline, cursor: usize) -> Option<
 }
 
 /// Draws the suggestion list under the caret; returns a clicked item's index.
-/// `font` is the editor's: suggestions are names to type, drawn as they'll read. `in_a_bar`: the
-/// first line says that Tab takes it, while none is chosen, and it keeps off the window's edges.
+/// `font` is the editor's: suggestions are names to type, drawn as they'll read. `in_a_bar`: it
+/// keeps off the window's edges. There, and where a word is typed that none is chosen for, the
+/// first line says that Tab takes it.
 fn show_offer(
     ui: &Ui,
     p: &Palette,
@@ -612,7 +636,8 @@ fn show_offer(
     let measure = |text: &str, font: FontId| {
         ui.painter().layout_no_wrap(text.to_owned(), font, Color32::PLACEHOLDER).size().x
     };
-    let tab = (in_a_bar && open.selected.is_none()).then(|| measure("Tab", sans(10.0)) + 8.0);
+    let says_tab = open.selected.is_none() && (in_a_bar || !open.offer.replace.is_empty());
+    let tab = says_tab.then(|| measure("Tab", sans(10.0)) + 8.0);
     let width = items
         .iter()
         .skip(first)

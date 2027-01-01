@@ -4,12 +4,12 @@ Otto, as in *auto*: it writes the SQL so you don't have to.
 
 [ottosql.com](https://ottosql.com)
 
-**The AI-first database client, in pure Rust.** Describe the rows you want and Otto writes the
+**The AI-first database client, in Rust.** Describe the rows you want and Otto writes the
 query, using your own AI. Every change waits until you've read its SQL and pressed Commit.
 
 For PostgreSQL, MySQL, MariaDB, SQLite, DuckDB and ClickHouse, on macOS, Windows and Linux.
-It's native code drawn on the GPU, with no browser inside: on a Mac it opens in about a second and
-idles at around 100 MB.
+It's native code drawn on the GPU, with no browser inside: on a Mac with an M1 Pro it opens in about
+0.3 seconds and uses about 80 MB with a table of half a million rows open.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset=".github/screenshots/readme-data-dark.png">

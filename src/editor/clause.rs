@@ -49,7 +49,23 @@ pub struct Known {
     labels: HashMap<String, String>,
     /// The columns, in lower case, whose values are only those its rows have shown.
     seen: BTreeSet<String>,
-    settled: bool,
+    /// What may still bring more to offer.
+    coming: Coming,
+}
+
+/// What's still being read of a table or its database.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Coming {
+    /// The table's definition, with the values its columns can have.
+    pub definition: bool,
+    /// The database's own functions.
+    pub functions: bool,
+}
+
+impl Coming {
+    pub fn any(self) -> bool {
+        self.definition || self.functions
+    }
 }
 
 /// What's said beside a value that the table's definition doesn't have.
@@ -60,13 +76,13 @@ pub type ColumnValues = Vec<(String, Vec<String>)>;
 
 impl Known {
     /// Of the columns that aren't `defined` to have certain values, those `seen` in the rows are
-    /// offered.
+    /// offered. No `routines`: the database's own functions are still being read.
     pub fn new(
         table: &str,
         columns: Vec<KnownColumn>,
         defined: ColumnValues,
         seen: ColumnValues,
-        routines: Vec<Routine>,
+        routines: Option<Vec<Routine>>,
         dialect: Dialect,
     ) -> Self {
         let mut schema = SchemaIndex::new(vec![table.to_owned()]);
@@ -78,17 +94,20 @@ impl Known {
             seen.into_iter().filter(|(name, values)| !values.is_empty() && !is_defined(name)).collect();
         let seen = only_seen.iter().map(|(name, _)| name.to_lowercase()).collect();
         schema.set_values(table, defined.into_iter().chain(only_seen).collect());
-        schema.set_routines(routines);
-        Self { table: dialect.identifier(table), schema, labels, seen, settled: true }
+        let coming = Coming { functions: routines.is_none(), ..Coming::default() };
+        if let Some(routines) = routines {
+            schema.set_routines(routines);
+        }
+        Self { table: dialect.identifier(table), schema, labels, seen, coming }
     }
 
     /// The same, while the table's definition is still being read: there may be more to offer.
     pub fn unsettled(self) -> Self {
-        Self { settled: false, ..self }
+        Self { coming: Coming { definition: true, ..self.coming }, ..self }
     }
 
-    pub(super) fn is_settled(&self) -> bool {
-        self.settled
+    pub(super) fn coming(&self) -> Coming {
+        self.coming
     }
 }
 
@@ -181,7 +200,7 @@ pub fn suggest(
     }
     let replace = replace.start - head.len()..replace.end - head.len();
     let unasked = !forced && replace.is_empty();
-    Some(Offer { replace, items, whole, unasked })
+    Some(Offer { replace, items, whole, unchosen: unasked })
 }
 
 /// How `item` has what's typed: all of it if nothing is.

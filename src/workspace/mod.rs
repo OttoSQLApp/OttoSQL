@@ -870,7 +870,7 @@ impl OpenTable {
 
     /// What its bar has to offer: its columns, the values each can have or has shown, and the
     /// database's own functions.
-    fn known(&self, d: Dialect, columns: &[FilterColumn], routines: &[Routine]) -> Option<Known> {
+    fn known(&self, d: Dialect, columns: &[FilterColumn], routines: Option<&[Routine]>) -> Option<Known> {
         let Loadable::Ready(shape) = &self.shape else { return None };
         let known = |c: &Column| KnownColumn {
             name: c.name.clone(),
@@ -884,7 +884,7 @@ impl OpenTable {
         };
         let named = shape.columns.iter().map(known).collect();
         let seen = self.seen.values(columns);
-        let known = Known::new(&self.info.table.name, named, defined, seen, routines.to_vec(), d);
+        let known = Known::new(&self.info.table.name, named, defined, seen, routines.map(<[_]>::to_vec), d);
         Some(if settled { known } else { known.unsettled() })
     }
 
@@ -1572,7 +1572,12 @@ impl Workspace {
         let schema_of = |t: &TableRef| t.schema.clone().unwrap_or_else(|| "main".to_owned());
         let qualified = named.iter().map(|(_, t)| (schema_of(&t.table), t.table.name.clone())).collect();
         let labels = named.into_iter().map(|(label, _)| label).collect();
-        self.schema.replace_tables(labels, qualified);
+        // The functions can come first, and say that there are schemas to pick from.
+        if matches!(self.tables, Loadable::Ready(_)) {
+            self.schema.replace_tables(labels, qualified);
+        } else {
+            self.schema.forget_tables();
+        }
         self.columns_asked.clear();
         self.every_column_asked = false;
         self.index_routines();
@@ -4493,7 +4498,7 @@ impl Workspace {
     }
 
     /// Fetches what autocomplete needs, once: the columns and definitions of the tables a query
-    /// names, or every table's columns while it names none.
+    /// names, or every table's columns while it names none. The lists are on their way already.
     fn learn(&mut self, needs: Needs, ctx: &egui::Context) {
         if needs.all && !self.every_column_asked {
             self.every_column_asked = true;
@@ -6787,6 +6792,55 @@ mod tests {
         assert_eq!(shown(&list), "failed");
         read_into(&mut list, &mut readings.tables, last, Ok("last"));
         assert_eq!(shown(&list), "last");
+    }
+
+    /// The functions can come before the tables, and say there are schemas to pick from: what's
+    /// typed is still waiting for the tables then.
+    #[test]
+    fn the_functions_coming_first_leave_the_tables_waited_for() {
+        use crate::{editor::complete::suggest, model::Draft};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shop.duckdb");
+        drop(duckdb::Connection::open(&path).unwrap());
+        let mut draft = Draft::new();
+        draft.set_driver(crate::model::Driver::Duckdb);
+        draft.path = path.display().to_string();
+        let config = draft.to_config(false).unwrap();
+        // Nothing it spawns runs: what comes is what's sent here.
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let (session, _) = runtime.block_on(crate::db::open(&config, None)).unwrap();
+        let (ctx, handle) = (egui::Context::default(), runtime.handle().clone());
+        let mut w = Workspace::new(&config, session, handle, &ctx, egui::ViewportId::ROOT);
+        let waits = |w: &Workspace| {
+            let text = "select billing.zz";
+            let (offer, needs) = suggest(text, text.len(), &w.schema, false, w.session.dialect());
+            (offer.map(|offer| offer.items[0].text.clone()), needs.list, needs.functions)
+        };
+        assert_eq!(waits(&w), (None, true, false));
+        let object = |schema: &str, name: &str| {
+            crate::db::routines::Object::postgres(
+                crate::db::routines::Kind::Function,
+                schema.into(),
+                name.into(),
+                1,
+            )
+        };
+        let reading = Reading { number: 1, quiet: false };
+        w.tx.send(Msg::Objects(reading, Ok(vec![object("main", "a"), object("billing", "zznet")]))).unwrap();
+        w.drain(&ctx);
+        assert!(w.picked_schema.is_some(), "there are two to pick from");
+        assert_eq!(waits(&w), (None, true, false));
+        let invoices = TableInfo {
+            table: TableRef { schema: Some("billing".into()), name: "invoices".into(), is_view: false },
+            label: "billing.invoices".into(),
+            estimated_rows: None,
+            materialized: false,
+            dictionary: false,
+            partition_of: None,
+        };
+        w.tx.send(Msg::Tables(reading, Ok(vec![invoices]))).unwrap();
+        w.drain(&ctx);
+        assert_eq!(waits(&w), (Some("zznet()".into()), false, false));
     }
 
     #[test]

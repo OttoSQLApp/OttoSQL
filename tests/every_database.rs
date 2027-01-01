@@ -624,6 +624,7 @@ every_database!(
     a_check_is_read_as_the_database_takes_it,
     autocomplete_offers_what_the_definitions_say,
     autocomplete_offers_columns_before_a_from_and_the_database_s_functions,
+    what_s_typed_before_the_lists_are_read_is_offered_once_they_are,
     the_functions_autocomplete_offers_are_there,
     a_column_two_tables_have_is_offered_as_the_database_takes_it,
     a_star_written_out_gives_the_same,
@@ -633,6 +634,8 @@ every_database!(
     the_where_bar_offers_what_a_column_can_be,
     the_where_bar_offers_what_its_rows_have,
     every_word_the_bars_offer_is_sql_here,
+    every_word_offered_right_after_a_table_is_sql_here,
+    where_comes_right_after_a_table,
     no_function_the_bars_offer_is_of_many_rows,
     a_query_tab_s_path_is_told_only_when_it_moves,
     a_bad_statement_is_not_a_lost_connection,
@@ -1739,6 +1742,22 @@ fn only_in_the_list(app: &mut common::WorkspaceApp, name: &str) {
 /// on its connection, which the tests' threads can't.
 async fn in_a_window(db: &Db, what: impl FnOnce(&mut common::WorkspaceApp) + Send + 'static) {
     in_a_window_on(db, Environment::Local, what).await;
+}
+
+/// The same, in one that hears nothing of its server until `HeldBack` is dropped.
+async fn in_a_window_held_back(
+    db: &Db,
+    what: impl FnOnce(&mut common::WorkspaceApp, common::HeldBack) + Send + 'static,
+) {
+    let (mut config, password) = (db.config.clone(), db.password.clone());
+    config.environment = Environment::Local;
+    let done = tokio::task::spawn_blocking(move || {
+        let (mut app, held) = common::workspace_held_back(config, password, egui::vec2(1500.0, 800.0));
+        what(&mut app, held);
+    });
+    if let Err(e) = done.await {
+        std::panic::resume_unwind(e.into_panic());
+    }
 }
 
 async fn in_a_window_on(
@@ -4460,6 +4479,96 @@ async fn autocomplete_offers_columns_before_a_from_and_the_database_s_functions(
     }
 }
 
+/// The lists of tables and functions are read as it's connected to. What's typed in a query tab
+/// before they've come is offered once they have, without another letter (until 1 Jan 2027 it took
+/// one), and nowhere but where it was typed.
+async fn what_s_typed_before_the_lists_are_read_is_offered_once_they_are(db: &Db) {
+    use egui::{Event, Key};
+    use egui_kittest::kittest::Queryable;
+    db.exec(&format!("CREATE TABLE {} (id INTEGER PRIMARY KEY, zzlate_one INTEGER)", db.q("birds"))).await;
+    let function = db.t("thrice");
+    let (make, unmake) = match db.kind {
+        Kind::Sqlite => (None, None),
+        Kind::Postgres => (
+            Some(format!(
+                "CREATE OR REPLACE FUNCTION {function}(x integer) RETURNS integer LANGUAGE sql IMMUTABLE \
+                 AS 'SELECT x * 3'"
+            )),
+            Some(format!("DROP FUNCTION {function}(integer)")),
+        ),
+        Kind::Mysql | Kind::Mariadb => {
+            db.exec(&format!("DROP FUNCTION IF EXISTS {function}")).await;
+            (
+                Some(format!("CREATE FUNCTION {function}(x INT) RETURNS INT DETERMINISTIC RETURN x * 3")),
+                Some(format!("DROP FUNCTION {function}")),
+            )
+        }
+        Kind::Duckdb => (Some(format!("CREATE OR REPLACE MACRO {function}(x) AS x * 3")), None),
+        Kind::Clickhouse => (
+            Some(format!("CREATE OR REPLACE FUNCTION {function} AS (x) -> x * 3")),
+            Some(format!("DROP FUNCTION {function}")),
+        ),
+    };
+    if let Some(sql) = &make {
+        db.exec(sql).await;
+    }
+    let (kind, birds) = (db.kind, db.t("birds"));
+    let begun = |name: &str| name[..name.len() - 2].to_owned();
+    let schema = match kind {
+        Kind::Postgres => "public",
+        Kind::Sqlite | Kind::Duckdb => "main",
+        Kind::Mysql | Kind::Mariadb | Kind::Clickhouse => &db.config.server.database,
+    };
+    let mut typed = vec![
+        (format!("select * from {}", begun(&birds)), birds.clone()),
+        (format!("select * from {schema}.{}", begun(&birds)), birds.clone()),
+        (format!("select * from {birds} wh"), "where".to_owned()),
+        (format!("select * from {birds} b where b.zzl"), "zzlate_one".to_owned()),
+        ("select zzlate".to_owned(), "zzlate_one".to_owned()),
+    ];
+    if make.is_some() {
+        typed.push((format!("select {}", begun(&function)), format!("{function}()")));
+        // ClickHouse keeps them in no database.
+        if kind != Kind::Clickhouse {
+            typed.push((format!("select {schema}.{}", begun(&function)), format!("{function}()")));
+        }
+    }
+    // The list beside the editor is made of options too: it's to have only those with `filter`.
+    let filter = |app: &mut common::WorkspaceApp, filter: &str| {
+        app.get_by_label("Filter tables and views").focus();
+        app.run_ok();
+        app.event(Event::Text(filter.to_owned()));
+        app.run_ok();
+    };
+    let moved = format!("sel from {}", begun(&birds));
+    for (sql, comes) in typed {
+        in_a_window_held_back(db, move |app, held| {
+            filter(app, "no table is called this");
+            type_in_a_new_tab(app, &sql);
+            assert_eq!(offered(app), [""; 0], "{kind:?}: {sql}: nothing's read yet");
+            drop(held);
+            common::wait_until(app, &format!("{kind:?}: {sql}"), |a| offered(a).contains(&comes));
+        })
+        .await;
+    }
+    in_a_window_held_back(db, move |app, held| {
+        filter(app, &birds);
+        type_in_a_new_tab(app, &moved);
+        for _ in "sel".len()..moved.len() {
+            app.key_press(Key::ArrowLeft);
+            app.run_ok();
+        }
+        drop(held);
+        common::wait_until(app, &format!("{kind:?}: the tables"), |a| !offered(a).is_empty());
+        app.run_ok();
+        assert_eq!(offered(app), [birds], "{kind:?}: in the list beside it, and no other's open");
+    })
+    .await;
+    if let Some(sql) = &unmake {
+        db.exec(sql).await;
+    }
+}
+
 /// Every function offered is one this database has, by the name it's offered as.
 async fn the_functions_autocomplete_offers_are_there(db: &Db) {
     // Written as functions, but part of its SQL, so no list has them: each is called instead.
@@ -6757,7 +6866,7 @@ async fn every_word_the_bars_offer_is_sql_here(db: &Db) {
         label: type_name.into(),
     };
     let columns = vec![column("id", "integer"), column("name", "varchar(100)"), column("note", "text")];
-    let known = Known::new(&db.t("people"), columns, vec![], vec![], vec![], d);
+    let known = Known::new(&db.t("people"), columns, vec![], vec![], Some(vec![]), d);
     let words = |clause, text: &str| -> Vec<String> {
         let offer = suggest(text, text.len(), clause, &known, true, d);
         let items = offer.map(|offer| offer.items).unwrap_or_default();
@@ -6836,6 +6945,148 @@ async fn every_word_the_bars_offer_is_sql_here(db: &Db) {
     assert!(wrong.is_empty(), "{:?} {}:\n{}", db.kind, db.server, wrong.join("\n"));
 }
 
+/// Each is tried in a statement of its own, right after the table's name.
+async fn every_word_offered_right_after_a_table_is_sql_here(db: &Db) {
+    use ottosql::editor::{SchemaIndex, SuggestionKind, complete::suggest};
+    db.people(3).await;
+    let (d, people, friends) = (db.d(), db.q("people"), db.q("friends"));
+    db.exec(&format!(
+        "CREATE TABLE {friends} (id INTEGER PRIMARY KEY, name VARCHAR(100) NOT NULL, \
+         score NUMERIC(10,2), note TEXT){}",
+        db.kind.table_options()
+    ))
+    .await;
+    let known = SchemaIndex::new(vec![db.t("people"), db.t("friends")]);
+    let words = |before: &str| -> BTreeSet<String> {
+        let typed = ('a'..='z').map(|letter| format!("{before} {letter}"));
+        let offers = typed.filter_map(|text| suggest(&text, text.len(), &known, false, d).0);
+        let items =
+            offers.inspect(|offer| assert!(offer.unchosen, "{:?} {before}", db.kind)).flat_map(|o| o.items);
+        items.filter(|i| i.kind == SuggestionKind::Keyword).map(|i| i.text).collect()
+    };
+    // Those a database has of its own, which want a table made for them.
+    let own = [
+        "any",
+        "anti",
+        "array",
+        "asof",
+        "final",
+        "format",
+        "global",
+        "paste",
+        "positional",
+        "prewhere",
+        "qualify",
+        "sample",
+        "semi",
+        "settings",
+        "straight_join",
+        "tablesample",
+    ];
+    let on = format!("on {friends}.id = {people}.id");
+    let joined = |word: &str, then: &str| match word {
+        "join" => Some(format!("{friends} {on} {then}")),
+        "left" | "inner" | "right" | "full" => Some(format!("join {friends} {on} {then}")),
+        "cross" | "natural" => Some(format!("join {friends} {then}")),
+        _ => None,
+    };
+    let select = format!("select 1 from {people}");
+    let join = format!("select 1 from {people} join {friends}");
+    let update = format!("update {people}");
+    let delete = format!("delete from {people}");
+    let insert = format!("insert into {friends} select id, name, score, note from {people}");
+    let set = format!("set note = 'x' where {people}.id = 1").replace(
+        "set note",
+        &match db.kind {
+            // Two tables have one.
+            Kind::Mysql | Kind::Mariadb => format!("set {people}.note"),
+            Kind::Sqlite | Kind::Postgres | Kind::Duckdb | Kind::Clickhouse => "set note".to_owned(),
+        },
+    );
+    let (mut ran, mut wrong) = (0, Vec::new());
+    for before in [&select, &join, &update, &delete, &insert] {
+        for word in words(before) {
+            // An INSERT's query goes on as any other does, but for these; and a join's own
+            // condition comes before what goes on from it.
+            let elsewhere = *before == insert && !["on", "returning"].contains(&word.as_str())
+                || *before == join && !["on", "using"].contains(&word.as_str());
+            if elsewhere || own.contains(&word.as_str()) {
+                continue;
+            }
+            // What makes a whole statement of it.
+            let rest = match (word.as_str(), db.kind) {
+                ("on", _) if *before == join => format!("{friends}.id = {people}.id"),
+                ("using", _) if *before == join => "(id)".to_owned(),
+                ("set", _) => set["set ".len()..].to_owned(),
+                ("using", Kind::Mysql | Kind::Mariadb) => format!("{people} join {friends} {on}"),
+                ("using", _) => format!("{friends} where {friends}.id = {people}.id"),
+                ("on", Kind::Mysql | Kind::Mariadb) => "duplicate key update note = 'x'".to_owned(),
+                ("on", _) => "conflict do nothing".to_owned(),
+                ("where", _) => "id = 1".to_owned(),
+                ("order" | "group", _) => "by id".to_owned(),
+                ("limit", _) => "1".to_owned(),
+                ("offset", _) => "0".to_owned(),
+                ("union", _) => "all select 1".to_owned(),
+                ("except" | "intersect", _) => "select 1".to_owned(),
+                ("having", _) => "count(*) > 0".to_owned(),
+                ("window", _) => "w as (order by id)".to_owned(),
+                ("for", _) => "update".to_owned(),
+                ("fetch", _) => "first 1 rows only".to_owned(),
+                ("use", _) => "index ()".to_owned(),
+                ("returning", _) => "id".to_owned(),
+                (word, _) => joined(word, if *before == update { &set } else { "" })
+                    .unwrap_or_else(|| panic!("{:?}: how does it go on? {before} {word}", db.kind)),
+            };
+            let mut sql = format!("{before} {word} {rest}");
+            if word == "having" {
+                sql = sql.replacen("select 1", "select count(*)", 1);
+            }
+            ran += 1;
+            if let Err(e) = db.try_exec(&sql).await {
+                // ClickHouse has UPDATE, for tables that are made for it.
+                if db.kind != Kind::Clickhouse || *before != update || e.failure.message.contains("yntax") {
+                    wrong.push(format!("{sql}: {}", e.failure.message));
+                }
+            }
+        }
+        db.exec(&format!("DELETE FROM {friends} WHERE id > 0")).await;
+    }
+    assert!(ran >= 15, "{:?}: only {ran} were tried", db.kind);
+    assert!(wrong.is_empty(), "{:?} {}:\n{}", db.kind, db.server, wrong.join("\n"));
+}
+
+/// `select * from people wh` had nothing for WHERE, as `wh` may be the table's alias: it has now,
+/// Tab takes it, and Enter still leaves an alias alone.
+async fn where_comes_right_after_a_table(db: &Db) {
+    use egui::accesskit::Role;
+    use egui::{Event, Key};
+    use egui_kittest::kittest::{NodeT, Queryable};
+    db.people(1).await;
+    let (kind, prefix, people) = (db.kind, db.prefix.clone(), db.t("people"));
+    in_a_window(db, move |app| {
+        app.get_by_label("Filter tables and views").focus();
+        app.run_ok();
+        app.event(Event::Text(prefix.clone()));
+        common::wait_until(app, "the table", |a| {
+            a.query_by_role_and_label(Role::ListBoxOption, &people).is_some()
+        });
+        let text = |a: &common::WorkspaceApp| a.get_by_label("SQL editor").accesskit_node().value().unwrap();
+        type_in_a_new_tab(app, &format!("select * from {people} wh"));
+        app.run_ok();
+        assert!(offered(app).contains(&"where".to_owned()), "{kind:?}: {:?}", offered(app));
+        app.key_press(Key::Tab);
+        app.run_ok();
+        assert_eq!(text(app), format!("select * from {people} where"), "{kind:?}");
+        type_in_a_new_tab(app, &format!("select * from {people} o"));
+        app.run_ok();
+        assert!(offered(app).contains(&"order".to_owned()), "{kind:?}: {:?}", offered(app));
+        app.key_press(Key::Enter);
+        app.run_ok();
+        assert_eq!(text(app), format!("select * from {people} o\n"), "{kind:?}: it's an alias");
+    })
+    .await;
+}
+
 /// A filter is asked of each row, so what's of many (`count`), makes many (`unnest`) or does
 /// something isn't offered. The database itself says which those are.
 async fn no_function_the_bars_offer_is_of_many_rows(db: &Db) {
@@ -6843,7 +7094,7 @@ async fn no_function_the_bars_offer_is_of_many_rows(db: &Db) {
     db.people(1).await;
     let d = db.d();
     let id = KnownColumn { name: "id".into(), type_name: "integer".into(), label: "integer".into() };
-    let known = Known::new(&db.t("people"), vec![id], vec![], vec![], vec![], d);
+    let known = Known::new(&db.t("people"), vec![id], vec![], vec![], Some(vec![]), d);
     let is_offered = |name: &str| {
         let typed = &name[..name.len() - 1];
         let offer = suggest(typed, typed.len(), Clause::Where, &known, false, d);

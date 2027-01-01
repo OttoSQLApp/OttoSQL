@@ -6,8 +6,9 @@
 //! list; a column's type where one is defined; the values a column can only have
 //! where it's compared with one; and otherwise the columns of the tables in sight
 //! there (WITH's and subqueries' included), then functions, tables and keywords.
-//! A word that's whole as typed goes on top, and where a name is being given (an
-//! alias, a new table's) nothing is offered.
+//! A word that's whole as typed goes on top, and where a name is being given (after AS, a
+//! new table's) nothing is offered. Right after a table it may be its alias or what comes
+//! next (`from orders wh`), so there the words are offered with none of them chosen.
 //!
 //! Names are found by their start, and after those by what else is typed of them
 //! ([`super::matching`]). Which tables a name can mean is [`super::scope`]'s, what
@@ -33,6 +34,8 @@ use super::values;
 #[derive(Default)]
 pub struct SchemaIndex {
     tables: Vec<String>,
+    /// Whether the list of them is read yet: until it is, no name typed is known for what it is.
+    tables_read: bool,
     /// Every table by its schema and name: for `schema.`, and to know
     /// `public.users` for the table called `users` here.
     qualified: Vec<(String, String)>,
@@ -49,9 +52,11 @@ pub struct SchemaIndex {
     not_in_star: HashMap<String, Vec<String>>,
     links: Vec<Link>,
     routines: Vec<Routine>,
+    /// Whether those are read yet: none may be there to know of.
+    routines_read: bool,
     /// The SQL that made each temporary table the query connection holds, which no list has.
     temporary: Vec<String>,
-    /// Bumped as columns or links arrive, so an offer waiting on them looks again.
+    /// Bumped as tables, columns, links or functions arrive, so an offer waiting on them looks again.
     version: u64,
 }
 
@@ -78,7 +83,7 @@ pub struct Routine {
 
 impl SchemaIndex {
     pub fn new(tables: Vec<String>) -> Self {
-        Self { tables, ..Default::default() }
+        Self { tables, tables_read: true, ..Default::default() }
     }
 
     /// With each table's schema and name, so `schema.` offers its tables.
@@ -91,8 +96,24 @@ impl SchemaIndex {
     pub fn replace_tables(&mut self, tables: Vec<String>, qualified: Vec<(String, String)>) {
         // The version goes on, so an offer made from the ones before looks again.
         let (temporary, routines) = (std::mem::take(&mut self.temporary), std::mem::take(&mut self.routines));
-        let version = self.version + 1;
-        *self = Self { tables, qualified, temporary, routines, version, ..Default::default() };
+        let (version, routines_read) = (self.version + 1, self.routines_read);
+        let tables_read = true;
+        *self = Self {
+            tables,
+            tables_read,
+            qualified,
+            temporary,
+            routines,
+            routines_read,
+            version,
+            ..Default::default()
+        };
+    }
+
+    /// There's no list of the tables: it's still being read, or couldn't be.
+    pub fn forget_tables(&mut self) {
+        self.replace_tables(Vec::new(), Vec::new());
+        self.tables_read = false;
     }
 
     /// The database's own functions and procedures.
@@ -100,14 +121,15 @@ impl SchemaIndex {
         // Two of one name, told apart by what they take, are written the same way.
         let mut seen = BTreeSet::new();
         routines.retain(|r| seen.insert((r.label.clone(), r.procedure)));
-        if routines != self.routines {
-            self.routines = routines;
+        if routines != self.routines || !self.routines_read {
+            (self.routines, self.routines_read) = (routines, true);
             self.version += 1;
         }
     }
 
-    pub fn routines(&self) -> &[Routine] {
-        &self.routines
+    /// The database's own functions and procedures, once they're read.
+    pub fn routines(&self) -> Option<&[Routine]> {
+        self.routines_read.then_some(&self.routines)
     }
 
     /// The temporary tables that query tabs have now, by the statements that made them.
@@ -175,7 +197,7 @@ impl SchemaIndex {
         self.not_in_star.get(&table.to_lowercase()).is_some_and(|apart| apart.iter().any(|c| c == column))
     }
 
-    /// Changes whenever columns or links arrive, or the tables are replaced.
+    /// Changes whenever columns, links or functions arrive, or the tables are replaced.
     pub fn version(&self) -> u64 {
         self.version
     }
@@ -278,11 +300,16 @@ pub struct Needs {
     pub tables: Vec<String>,
     /// Every table's columns: nothing says yet which the query is about.
     pub all: bool,
+    /// The list of tables, which comes by itself after connecting. Any name could be one's until
+    /// then, or a schema's.
+    pub list: bool,
+    /// The database's own functions, which come by themselves after connecting.
+    pub functions: bool,
 }
 
 impl Needs {
     pub fn any(&self) -> bool {
-        self.all || !self.tables.is_empty()
+        self.all || self.list || self.functions || !self.tables.is_empty()
     }
 
     fn also(&mut self, table: &str) {
@@ -299,9 +326,10 @@ pub struct Offer {
     pub items: Vec<Suggestion>,
     /// The first item is the word as it stands: a name or a keyword typed in full.
     pub whole: bool,
-    /// Nothing's typed or asked for yet, and it's offered as so few things can come here. Enter
-    /// is still a new line, until one is moved to.
-    pub unasked: bool,
+    /// None of them is chosen until it's moved to, and Enter is still a new line: nothing's typed
+    /// or asked for yet, and they're offered as so few things can come here; or what's typed may
+    /// be a name being given, a table's alias.
+    pub unchosen: bool,
 }
 
 const MAX_ITEMS: usize = 50;
@@ -339,37 +367,8 @@ const NEVER_AFTER_A_VALUE: [&str; 15] = [
     "INSERT", "REVOKE", "SHOW", "TRUNCATE", "UPDATE",
 ];
 
-/// Keywords that can come after a table and its alias, the usual ones first.
-const AFTER_AN_ALIAS: &[&str] = &[
-    "WHERE",
-    "JOIN",
-    "ON",
-    "LEFT",
-    "INNER",
-    "ORDER",
-    "GROUP",
-    "LIMIT",
-    "RIGHT",
-    "FULL",
-    "CROSS",
-    "NATURAL",
-    "USING",
-    "UNION",
-    "HAVING",
-    "OFFSET",
-    "EXCEPT",
-    "INTERSECT",
-    "WINDOW",
-    "FOR",
-    "FETCH",
-    "RETURNING",
-    "SET",
-    "SELECT",
-    "VALUES",
-    "DEFAULT",
-    "WHEN",
-    "USE",
-];
+/// Keywords that a table is joined to another with.
+const JOINS: [&str; 7] = ["JOIN", "LEFT", "INNER", "RIGHT", "FULL", "CROSS", "NATURAL"];
 /// Keywords that can come after INSERT INTO's table, or its columns.
 const AFTER_INTO: &[&str] =
     &["VALUES", "SELECT", "DEFAULT", "AS", "ON", "USING", "RETURNING", "SET", "WITH", "TABLE", "FROM"];
@@ -400,7 +399,8 @@ pub fn suggest(
     let tab = tables_of_tab(text, &script, &statements, here, schema, dialect);
     let tables = Tables::new(text, &words, schema, &tab, dialect);
     let scope = Scope::of(text, &words, &tables);
-    let mut needs = Needs { tables: scope.wants.iter().cloned().collect(), all: false };
+    let wants = scope.wants.iter().cloned().collect();
+    let mut needs = Needs { tables: wants, list: !schema.tables_read, ..Needs::default() };
     let place_after = |n: usize| Here {
         text,
         words: &words,
@@ -426,7 +426,7 @@ pub fn suggest(
     // Asked for right after a `*`: the columns it stands for.
     if let Some(star) = selected::star_at(text, &words, cursor, &scope.blocks).filter(|_| forced) {
         let all = place_after(star).all_columns(star);
-        let offer = |(replace, item)| Offer { replace, items: vec![item], whole: false, unasked: false };
+        let offer = |(replace, item)| Offer { replace, items: vec![item], whole: false, unchosen: false };
         return (all.map(offer), needs);
     }
 
@@ -457,7 +457,7 @@ pub fn suggest(
         let values = choices.iter().flat_map(|choices| values_offered(choices, &nothing, dialect));
         let mut items: Vec<Suggestion> = values.map(|found| found.item).chain(conditions).collect();
         items.truncate(MAX_ITEMS);
-        let offer = Offer { replace: cursor..cursor, items, whole: false, unasked: true };
+        let offer = Offer { replace: cursor..cursor, items, whole: false, unchosen: true };
         return (Some(offer).filter(|offer| !offer.items.is_empty()), needs);
     }
     let walk = Walk::through(text, before, dialect);
@@ -478,6 +478,8 @@ pub fn suggest(
     let mut items: Vec<Found> = Vec::new();
     // The word is a keyword typed in full, where one can stand.
     let mut keyword_typed = false;
+    // It may be the alias a table's given.
+    let mut may_be_a_name = false;
     if let Some(qualifier) = qualifier {
         // An upsert's `excluded`, unless a table goes by it.
         let upserts = qualifier.eq_ignore_ascii_case(EXCLUDED) && in_upsert(text, before, dialect);
@@ -497,6 +499,7 @@ pub fn suggest(
                 Some(Found { how: typed.how(name)?, item })
             }));
             if !is_any(text, introduced, &TABLE_KEYWORDS) {
+                needs.functions = !schema.routines_read;
                 let own = schema.routines.iter().filter(|r| r.schema.eq_ignore_ascii_case(&qualifier));
                 let own = own.filter(|r| r.procedure == called);
                 items.extend(own.filter_map(|r| routine(&r.name, &typed, dialect, &text[end..])));
@@ -507,6 +510,7 @@ pub fn suggest(
             items.extend(table.columns(schema).iter().filter_map(|(n, t)| column(n, t)));
         }
     } else if is(text, before.last(), "CALL") {
+        needs.functions = !schema.routines_read;
         let own = schema.routines.iter().filter(|r| r.procedure);
         items.extend(own.filter_map(|r| routine(&r.label, &typed, dialect, &text[end..])));
     } else if place == Some(Wants::Type) || define::casts(text, before, dialect) {
@@ -566,15 +570,25 @@ pub fn suggest(
             named.map_or_else(|| tables.knows(name), |table| table.is_known(schema))
         };
         // `from orders o` has what it names, so what's next is one of these keywords.
-        let next = keyword_at.filter(|_| wants_table).and_then(|i| after_a_table(text, before, i, dialect));
-        let table_named = next.is_some();
-        if !table_named && gives_a_name(text, before, wants_table, dialect, is_table) {
-            return (None, needs);
+        let table_at = keyword_at.filter(|_| wants_table);
+        let mut next = table_at.and_then(|i| after_a_table(text, before, i, dialect));
+        if next.is_none() && gives_a_name(text, before, wants_table, dialect, is_table) {
+            // `from orders` may have an alias next, or go on without one.
+            let unnamed = table_at.filter(|&i| ends_a_table(text, before, i));
+            next = unnamed.map(|i| goes_on(text, before, i, dialect)).filter(|words| !words.is_empty());
+            if next.is_none() {
+                return (None, needs);
+            }
+            may_be_a_name = true;
         }
+        let table_named = next.is_some();
         let placed: Vec<(Found, bool)> = placed_words(&walk, &matches, prefix).collect();
         let is_placed = placed.iter().any(|(found, _)| found.item.text.eq_ignore_ascii_case(word));
         keyword_typed = is_placed && !(wants_table && !table_named)
-            || sql::is_keyword(word) && keyword_fits(text, before, word, wants_table, dialect);
+            || match &next {
+                Some(words) => words.iter().any(|next| next.eq_ignore_ascii_case(word)),
+                None => sql::is_keyword(word) && keyword_fits(text, before, word, wants_table, dialect),
+            };
         let (due, usual): (Vec<_>, Vec<_>) = placed.into_iter().partition(|(_, due)| *due);
         let offers_keywords = (!wants_table || table_named) && !prefix.is_empty();
         // Every table's columns, where it doesn't say yet which it's about.
@@ -623,6 +637,7 @@ pub fn suggest(
             }
         }
         if !wants_table && !prefix.is_empty() {
+            needs.functions = !schema.routines_read && !prefix.starts_with(char::is_numeric);
             let own = schema.routines.iter().filter(|r| !r.procedure);
             items.extend(own.filter_map(|r| routine(&r.label, &typed, dialect, &text[end..])));
             items.extend(functions_offered(&typed, prefix, dialect, &text[end..]));
@@ -636,7 +651,7 @@ pub fn suggest(
                 .filter(|found| found.item.kind == SuggestionKind::Function)
                 .map(|found| found.item.text.to_lowercase())
                 .collect();
-            for word in next.unwrap_or(sql::keywords()) {
+            for word in next.as_deref().unwrap_or(sql::keywords()) {
                 if matches(word) && !functions.contains(&format!("{}()", word.to_lowercase())) {
                     items.push(keyword(prefix, word));
                 }
@@ -699,7 +714,7 @@ pub fn suggest(
     if items.is_empty() || (items.len() == 1 && items[0].text == word) {
         return (None, needs);
     }
-    (Some(Offer { replace: start..end, items, whole, unasked }), needs)
+    (Some(Offer { replace: start..end, items, whole, unchosen: unasked || may_be_a_name }), needs)
 }
 
 /// The string, comment or quoted name that `cursor` is in: one still open there too, as a `--`
@@ -791,7 +806,7 @@ fn offer_in_string(
     let mut items: Vec<Suggestion> = found.into_iter().map(|found| found.item).collect();
     items.truncate(MAX_ITEMS);
     let nothing_new = items.is_empty() || items.len() == 1 && whole;
-    (!nothing_new).then_some(Offer { replace, items, whole, unasked: false })
+    (!nothing_new).then_some(Offer { replace, items, whole, unchosen: false })
 }
 
 /// What the row an upsert was to insert goes by in its DO UPDATE.
@@ -907,14 +922,14 @@ fn after_a_table(
     before: &[&Token],
     keyword: usize,
     dialect: Dialect,
-) -> Option<&'static [&'static str]> {
+) -> Option<Vec<&'static str>> {
     let last = before.len() - 1;
     let named = |i: usize| i > keyword && is_name(before.get(i));
     let closed = |i: usize| i > keyword && is(text, before.get(i), ")");
     if is(text, before.get(keyword), "INTO") {
         let on_its_way = ["TEMP", "TEMPORARY", "UNLOGGED"];
         let done = closed(last) || named(last) && !is_any(text, before.get(last), &on_its_way);
-        return done.then_some(AFTER_INTO);
+        return done.then(|| AFTER_INTO.to_vec());
     }
     if !named(last) || is_any(text, before.get(last), scope::after_a_table(dialect)) {
         return None;
@@ -922,11 +937,69 @@ fn after_a_table(
     // The table, or the subquery's bracket, that it's the alias of.
     let of = if is(text, before.get(last - 1), "AS") { last.checked_sub(2)? } else { last - 1 };
     let table = named(of) && !is_any(text, before.get(of), &["IGNORE", "LOW_PRIORITY"]);
-    (table || closed(of)).then_some(AFTER_AN_ALIAS)
+    (table || closed(of)).then(|| goes_on(text, before, keyword, dialect))
 }
 
-/// Whether the word after `before` is a name being given, so nothing known can be meant: after
-/// AS, after a table (its alias), after a subquery in FROM.
+/// Whether `before` ends with a table after the keyword at `keyword`: its name, or a call to the
+/// function that gives its rows. Not a subquery, which most databases want an alias for.
+fn ends_a_table(text: &str, before: &[&Token], keyword: usize) -> bool {
+    let called = || opening(text, before).and_then(|open| open.checked_sub(1)).filter(|&i| i > keyword);
+    is_name(before.last()) || is(text, before.last(), ")") && called().is_some_and(|i| is_name(before.get(i)))
+}
+
+/// The keywords that can come after a table, or after its alias, where `keyword` is the one that
+/// brings the table in; the usual ones first. None after `truncate table orders`.
+fn goes_on(text: &str, before: &[&Token], keyword: usize, dialect: Dialect) -> Vec<&'static str> {
+    use Dialect::{Clickhouse, Duckdb, Mysql, Postgres, Sqlite};
+    let brought_in_by = |word: &str| is(text, before.get(keyword), word);
+    let comes_after = |word: &str| keyword > 0 && is(text, before.get(keyword - 1), word);
+    let has = |word: &str| before.iter().any(|t| is(text, Some(t), word));
+    let joins = JOINS.into_iter().filter(|word| match dialect {
+        Postgres | Sqlite | Duckdb => true,
+        // `from orders full` is an alias to MySQL.
+        Mysql => *word != "FULL",
+        Clickhouse => *word != "NATURAL",
+    });
+    let returns = matches!(dialect, Postgres | Sqlite | Duckdb);
+    if brought_in_by("UPDATE") {
+        let mut words = vec!["SET"];
+        words.extend(joins.filter(|_| dialect == Mysql));
+        return words;
+    }
+    if brought_in_by("FROM") && comes_after("DELETE") {
+        let mut words = vec!["WHERE"];
+        words.extend(matches!(dialect, Postgres | Mysql | Duckdb).then_some("USING"));
+        words.extend((dialect == Mysql).then_some(["ORDER", "LIMIT"]).into_iter().flatten());
+        words.extend(returns.then_some("RETURNING"));
+        return words;
+    }
+    if !brought_in_by("FROM") && !brought_in_by("JOIN") {
+        return Vec::new();
+    }
+    let on_what = brought_in_by("JOIN") && !comes_after("CROSS") && !comes_after("NATURAL");
+    let mut words = if on_what { vec!["ON", "USING"] } else { Vec::new() };
+    words.push("WHERE");
+    words.extend(joins);
+    words.extend(["ORDER", "GROUP", "LIMIT", "UNION", "HAVING"]);
+    // SQLite's and MySQL's comes after a LIMIT only.
+    words.extend(matches!(dialect, Postgres | Duckdb | Clickhouse).then_some("OFFSET"));
+    words.extend(["EXCEPT", "INTERSECT", "WINDOW"]);
+    words.extend(matches!(dialect, Postgres | Mysql).then_some("FOR"));
+    words.extend(matches!(dialect, Postgres).then_some("FETCH"));
+    words.extend((dialect == Mysql).then_some("USE"));
+    // INSERT INTO … SELECT … FROM orders ON CONFLICT, which SQLite wants a WHERE before.
+    let conflicts = has("INSERT") && matches!(dialect, Postgres | Mysql | Duckdb);
+    words.extend((conflicts && !on_what).then_some("ON"));
+    let changes = ["INSERT", "UPDATE", "DELETE"].into_iter().any(has);
+    words.extend((changes && returns).then_some("RETURNING"));
+    // `from orders select id`.
+    let begins = keyword == 0 || comes_after("(");
+    words.extend((begins && matches!(dialect, Duckdb | Clickhouse)).then_some("SELECT"));
+    words
+}
+
+/// Whether the word after `before` is a name being given: after AS, after a subquery in FROM, and
+/// after a table (its alias), where it may be what comes next too.
 fn gives_a_name(
     text: &str,
     before: &[&Token],

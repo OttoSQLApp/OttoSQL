@@ -496,15 +496,24 @@ fn a_joined_table_typed_in_full_still_gets_its_on_clause() {
 fn nothing_is_offered_where_a_name_is_given() {
     for dialect in DIALECTS {
         for text in [
-            "select * from orders o|",
             "select * from orders as o|",
-            "select * from shop.orders o|",
-            "select * from settings s join orders o|",
+            "select * from orders as wh|",
+            "select * from settings s join orders as o|",
             "select * from (select id from orders where id = 1) o|",
             "select * from settings, (select id from orders where id = 1) o|",
             "select id as o| from orders",
-            "delete from orders o|",
+            "delete from orders as wh|",
+            // No word that goes on begins so.
+            "select * from orders x|",
+            "select * from shop.orders x|",
             "update orders o|",
+            "truncate table orders c|",
+            "drop table orders c|",
+            "describe orders w|",
+            // There in full, or nothing typed yet.
+            "select * from orders where|",
+            "select * from orders left|",
+            "select * from orders |",
         ] {
             assert_eq!(top(text, dialect), None, "{dialect:?} {text}");
         }
@@ -527,6 +536,102 @@ fn nothing_is_offered_where_a_name_is_given() {
             }
         };
         assert_eq!(top(join, dialect).map(|t| t.0), Some("online_orders".to_owned()), "{dialect:?} {join}");
+    }
+}
+
+/// It may be the table's alias, so none is chosen: Enter leaves it as it is (until 2026-12-31
+/// nothing was offered: `select * from orders wh` had to be typed to the end).
+#[test]
+fn right_after_a_table_come_the_words_that_go_on_from_it() {
+    use Dialect::*;
+    let all = &DIALECTS[..];
+    let but = |not: Dialect| DIALECTS.into_iter().filter(|d| *d != not).collect::<Vec<_>>();
+    let (but_mysql, but_clickhouse) = (but(Mysql), but(Clickhouse));
+    let cases: &[(&str, &str, &[Dialect])] = &[
+        ("select * from orders wh|", "where", all),
+        ("SELECT * FROM orders WH|", "WHERE", all),
+        ("select * from orders\nwh|", "where", all),
+        ("select * from orders wh|\norder by id", "where", all),
+        ("select * from shop.orders wh|", "where", all),
+        ("select * from settings s, orders wh|", "where", all),
+        ("select * from settings where id in (select id from orders wh|)", "where", all),
+        ("with a as (select 1 as b) select * from a wh|", "where", all),
+        ("select * from generate_series(1, 3) wh|", "where", all),
+        ("select * from orders o|", "order", all),
+        // OR is a word of SQL's, but not one that can come here.
+        ("select * from orders or|", "order", all),
+        ("select * from orders gr|", "group", all),
+        ("select * from orders li|", "limit", all),
+        ("select * from orders jo|", "join", all),
+        ("select * from orders le|", "left", all),
+        ("select * from orders in|", "inner", all),
+        ("select * from orders un|", "union", all),
+        ("select * from orders ha|", "having", all),
+        ("select * from orders fu|", "full", &but_mysql),
+        ("select * from orders na|", "natural", &but_clickhouse),
+        ("select * from orders off|", "offset", &[Postgres, Duckdb, Clickhouse]),
+        ("select * from orders fet|", "fetch", &[Postgres]),
+        ("select * from orders fi|", "final", &[Clickhouse]),
+        ("select * from settings s join orders o|", "on", all),
+        ("select * from settings s join orders us|", "using", all),
+        ("select * from settings s cross join orders o|", "order", all),
+        ("update orders se|", "set", all),
+        ("update orders jo|", "join", &[Mysql]),
+        ("delete from orders wh|", "where", all),
+        ("delete from orders ret|", "returning", &[Postgres, Sqlite, Duckdb]),
+        ("delete from orders li|", "limit", &[Mysql]),
+        ("insert into settings select id from orders re|", "returning", &[Postgres, Sqlite, Duckdb]),
+        ("from orders sel|", "select", &[Duckdb, Clickhouse]),
+    ];
+    for &(text, first, dialects) in cases {
+        for dialect in DIALECTS {
+            for forced in [false, true] {
+                let offer = offer_with(text, &lookalikes(), forced, dialect);
+                let found = offer.as_ref().map(|offer| offer.items[0].text.as_str());
+                let due = dialects.contains(&dialect).then_some(first);
+                assert_eq!(found, due, "{dialect:?} {text}");
+                assert!(
+                    offer.is_none_or(|o| o.unchosen && !o.whole),
+                    "{dialect:?} {text}: Enter's a new line"
+                );
+            }
+        }
+    }
+    // Only words: another table can't come there, nor a column.
+    for dialect in DIALECTS {
+        for letter in 'a'..='z' {
+            let offer = offer_with(&format!("select * from orders {letter}|"), &lookalikes(), false, dialect);
+            let items = offer.map(|offer| offer.items).unwrap_or_default();
+            assert!(
+                items.iter().all(|i| i.kind == SuggestionKind::Keyword),
+                "{dialect:?} {letter}: {items:?}"
+            );
+        }
+    }
+}
+
+/// With its alias there, it's one of them for sure, and the first is chosen.
+#[test]
+fn after_a_table_s_alias_the_first_word_is_chosen() {
+    for dialect in DIALECTS {
+        for (text, first) in [
+            ("select * from orders o wh|", "where"),
+            ("select * from orders as o or|", "order"),
+            ("select * from settings s join orders o o|", "on"),
+            ("update orders o se|", "set"),
+        ] {
+            let offer = offer_with(text, &lookalikes(), false, dialect).unwrap();
+            assert_eq!(offer.items[0].text, first, "{dialect:?} {text}");
+            assert!(!offer.unchosen && !offer.whole, "{dialect:?} {text}");
+        }
+        // SET goes on from UPDATE's table only.
+        assert_eq!(
+            top("select * from orders o se|", dialect).map(|t| t.0 == "set"),
+            match dialect {
+                Dialect::Duckdb | Dialect::Clickhouse => Some(false),
+                Dialect::Postgres | Dialect::Mysql | Dialect::Sqlite => None,
+            }
+        );
     }
 }
 
@@ -663,7 +768,7 @@ fn after_a_table_and_its_alias_come_keywords() {
     assert_eq!(first("select * from orders o wh|", 1), ["where"]);
     assert_eq!(first("select * from orders as o le|", 1), ["left"]);
     assert_eq!(first("select * from (select id from orders) o wh|", 1), ["where"]);
-    assert_eq!(at("select * from orders o join customers c us|"), ["using", "use"]);
+    assert_eq!(at("select * from orders o join customers c us|"), ["using"]);
     assert_eq!(at("select * from orders o join customers c o|")[0], "on");
     for from in ["orders o", "orders as o", "(select id from orders where id = 1) o"] {
         assert_eq!(
@@ -1033,6 +1138,83 @@ fn nothing_half_written_is_too_much() {
 
 // ---- Names found by more than their start ----
 
+/// Where one of the database's own functions could go, and nowhere else, until they're read.
+#[test]
+fn own_functions_are_waited_for_where_one_can_go() {
+    let tables = vec!["orders".to_owned(), "billing.invoices".to_owned()];
+    let named = vec![("public".into(), "orders".into()), ("billing".into(), "invoices".into())];
+    let mut s = SchemaIndex::new(tables).with_schemas(named);
+    let waits =
+        |text: &str, s: &SchemaIndex| suggest(text, text.len(), s, false, Dialect::Postgres).1.functions;
+    let can =
+        ["select zz", "select * from orders where zz", "select billing.", "select billing.n", "call cl"];
+    let cannot = [
+        "select ",
+        "select 1",
+        "select 'zz",
+        "select * from zz",
+        "select * from billing.n",
+        "select * from orders o where o.zz",
+        "create table zz",
+        "select total as zz",
+    ];
+    for text in can {
+        assert!(waits(text, &s), "{text}");
+    }
+    for text in cannot {
+        assert!(!waits(text, &s), "{text}");
+    }
+    assert_eq!(s.routines(), None);
+    // Read, and there are none. What's read stays so while the tables are read again.
+    let version = s.version();
+    s.set_routines(Vec::new());
+    assert_ne!(s.version(), version, "what waited looks again");
+    s.replace_tables(vec!["orders".into()], vec![("billing".into(), "invoices".into())]);
+    assert_eq!(s.routines(), Some(&[][..]));
+    for text in can {
+        assert!(!waits(text, &s), "{text}");
+    }
+}
+
+/// Until the list of tables is read, any name could be one's or a schema's.
+#[test]
+fn the_list_of_tables_is_waited_for_till_it_s_read() {
+    let waits = |text: &str, s: &SchemaIndex| {
+        let (offer, needs) = suggest(text, text.len(), s, false, Dialect::Postgres);
+        (offer.is_some(), needs.list)
+    };
+    let typed = [
+        "select * from ",
+        "select * from ord",
+        "select billing.inv",
+        "select * from orders wh",
+        "update ord",
+    ];
+    let mut s = SchemaIndex::default();
+    for text in typed {
+        assert_eq!(waits(text, &s), (false, true), "{text}");
+    }
+    // The functions are another list.
+    s.set_routines(Vec::new());
+    assert_eq!(waits("select * from ord", &s), (false, true));
+    let version = s.version();
+    s.replace_tables(
+        vec!["orders".into(), "billing.invoices".into()],
+        vec![("public".into(), "orders".into()), ("billing".into(), "invoices".into())],
+    );
+    assert_ne!(s.version(), version, "what waited looks again");
+    for text in typed {
+        assert_eq!(waits(text, &s), (true, false), "{text}");
+    }
+    // There may be none to read, and then there's nothing to wait for.
+    s.replace_tables(Vec::new(), Vec::new());
+    assert_eq!(waits("select * from ord", &s), (false, false));
+    // Lost, they're waited for again. The functions stay read.
+    s.forget_tables();
+    assert_eq!(waits("select * from ord", &s), (false, true));
+    assert!(s.routines().is_some());
+}
+
 /// A shop whose names have words in them, and what its definitions say.
 fn shop() -> SchemaIndex {
     let mut s = linked();
@@ -1300,14 +1482,14 @@ fn a_column_s_values_are_offered_where_it_s_compared() {
             "select * from orders o join customers c on true where o.status = |",
         ] {
             let offer = offer_in(text, dialect).unwrap_or_else(|| panic!("{dialect:?} {text}"));
-            assert!(offer.unasked, "{dialect:?} {text}: Enter is still a new line");
+            assert!(offer.unchosen, "{dialect:?} {text}: Enter is still a new line");
             assert_eq!(offer.items[0].kind, SuggestionKind::Value);
             assert_eq!(offer.items[0].detail.to_lowercase(), "status");
             assert_eq!(texts(Some(offer)), STATUSES, "{dialect:?} {text}");
         }
         // Asked for, they're over all that can come there.
         let asked = offer_with("select * from orders where status = |", &shop(), true, dialect).unwrap();
-        assert!(!asked.unasked);
+        assert!(!asked.unchosen);
         assert_eq!(texts(Some(asked))[..4], STATUSES, "{dialect:?}");
         // As one's typed, without its quotes.
         assert_eq!(texts(offer_in("select * from orders where status = pa|", dialect))[0], "'paid'");
@@ -1481,7 +1663,7 @@ fn after_on_comes_what_joins_the_two() {
             ),
         ] {
             let offer = offer_in(text, dialect).unwrap_or_else(|| panic!("{dialect:?} {text}"));
-            assert!(offer.unasked && offer.items[0].kind == SuggestionKind::Join, "{text}");
+            assert!(offer.unchosen && offer.items[0].kind == SuggestionKind::Join, "{text}");
             assert_eq!(texts(Some(offer)), [on], "{dialect:?} {text}");
         }
         let typed = texts(offer_in("select * from orders o join customers c on c|", dialect));
@@ -1557,8 +1739,9 @@ fn every_table_s_columns_before_there_s_a_from() {
 #[test]
 fn they_re_asked_for_once_and_a_table_that_s_named_is_still_read() {
     let mut s = SchemaIndex::new(vec!["orders".into(), "customers".into()]);
+    s.set_routines(Vec::new());
     let needs = |text: &str, s: &SchemaIndex| suggest(text, text.len(), s, false, Dialect::Postgres).1;
-    assert_eq!(needs("select to", &s), Needs { tables: vec![], all: true });
+    assert_eq!(needs("select to", &s), Needs { all: true, ..Needs::default() });
     assert_eq!(needs("select ", &s), Needs::default(), "not before a letter's typed");
     assert_eq!(needs("select 1", &s), Needs::default());
     assert_eq!(needs("select * from orders where to", &s).tables, ["orders"]);

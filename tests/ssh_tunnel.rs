@@ -426,9 +426,11 @@ async fn a_failure_says_which_part_failed() {
     docker(&["pause", SERVER]);
     let started = Instant::now();
     let silent = says(&d, None).await;
+    // Its own time: a busy Docker can take seconds over the unpause.
+    let took = started.elapsed();
     docker(&["unpause", SERVER]);
     assert_eq!(silent, "The SSH server at 127.0.0.1:2222 didn't answer within 2 s");
-    assert!(started.elapsed() < Duration::from_secs(5), "took {:?}", started.elapsed());
+    assert!(took < Duration::from_secs(5), "took {took:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

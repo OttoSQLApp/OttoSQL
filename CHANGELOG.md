@@ -3,6 +3,11 @@
 Each version's changes, the newest first. OttoSQL shows these under What's new, and each release on
 GitHub carries its own.
 
+## 0.5.1 (2027-01-01)
+
+- Autocomplete offers what can come right after a table's name, such as WHERE, JOIN and ORDER BY. Press Tab to take the first. Enter is still a new line, so a short name you give the table stays as you typed it.
+- Tables, and functions made in your database, are offered even when you start typing one before OttoSQL has finished reading the lists of them.
+
 ## 0.5.0 (2027-01-01)
 
 - The first version: a database client for PostgreSQL, MySQL, MariaDB, SQLite, DuckDB and ClickHouse, on macOS, Windows and Linux.

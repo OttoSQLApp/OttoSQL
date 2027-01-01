@@ -10,10 +10,10 @@ use egui::text::{CCursor, CCursorRange};
 use egui::text_edit::TextEditOutput;
 use egui::{Event, EventFilter, FocusDirection, Id, ImeEvent, Key, Modifiers, Rect, TextEdit, Ui, pos2};
 
-use super::clause::{self, Clause, Known};
+use super::clause::{self, Clause, Coming, Known};
 use super::complete::Offer;
 use super::sql::Dialect;
-use super::{COMPLETE, OpenOffer, char_to_byte, show_offer, typed_before_accepting};
+use super::{COMPLETE, OpenOffer, Waiting, char_to_byte, show_offer, typed_before_accepting};
 use crate::theme::{Palette, mono};
 
 /// The box that a list is for, and what it has to offer.
@@ -29,9 +29,9 @@ pub struct Bar<'a> {
 #[derive(Default)]
 pub struct BarList {
     open: Option<OpenOffer>,
-    /// What was typed or asked for got no list, and the table's definition was still being
-    /// read. Whether it was asked for.
-    waiting: Option<bool>,
+    /// The table's definition or the database's own functions were still being read: what was to
+    /// come.
+    waiting: Option<Waiting<Coming>>,
     /// Tab came in the same frame as what's typed before it, which the list has yet to follow.
     take_next: bool,
     /// Tab came like that and there's no list for it, so it goes on to the next box.
@@ -151,19 +151,21 @@ impl BarList {
 
     fn look(&mut self, bar: Bar, text: &str, cursor: usize, forced: bool) {
         let offer = clause::suggest(text, cursor, bar.clause, bar.known, forced, bar.dialect);
-        self.waiting = (offer.is_none() && !bar.known.is_settled()).then_some(forced);
+        let coming = bar.known.coming();
+        self.waiting = (offer.is_none() && coming.any()).then(|| Waiting::new(text, cursor, forced, coming));
         self.open = offer.map(|offer| OpenOffer { offer, selected: None, forced, version: 0 });
     }
 
-    /// A fresh look as something's typed, or the table's definition comes. Otherwise an open
+    /// A fresh look as something's typed, or what it waited on comes. Otherwise an open
     /// list only follows the cursor within its word.
     fn follow(&mut self, bar: Bar, text: &str, cursor: usize, changed: bool, typed: bool) {
         let forced = self.open.as_ref().is_some_and(|open| open.forced);
         if changed && typed {
             return self.look(bar, text, cursor, forced);
         }
-        if let Some(forced) = self.waiting.filter(|_| bar.known.is_settled()) {
-            return self.look(bar, text, cursor, forced);
+        self.waiting = self.waiting.filter(|waiting| waiting.is_for(text, cursor));
+        if let Some(waiting) = self.waiting.filter(|waiting| waiting.had != bar.known.coming()) {
+            return self.look(bar, text, cursor, waiting.forced);
         }
         let Some(before) = self.open.take() else { return };
         self.look(bar, text, cursor, forced);
@@ -206,3 +208,6 @@ fn cursor_of(ui: &Ui, id: Id, text: &str) -> usize {
     let range = TextEdit::load_state(ui.ctx(), id).and_then(|state| state.cursor.char_range());
     range.map_or(text.len(), |range| char_to_byte(text, range.primary.index.0))
 }
+
+#[cfg(test)]
+mod tests;

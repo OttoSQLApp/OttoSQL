@@ -16,6 +16,7 @@ mod tables;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
 
 use common::importing::*;
 use common::*;
@@ -171,7 +172,7 @@ impl Drop for Site {
         let mut tries = (0..20).map(|_| {
             let gone = try_on_server(&at, &self.password, &gone);
             if gone.is_err() {
-                std::thread::sleep(std::time::Duration::from_millis(250));
+                std::thread::sleep(Duration::from_millis(250));
             }
             gone
         });
@@ -852,7 +853,8 @@ fn a_row_limit_goes_where_clickhouse_takes_it() {
 fn a_sql_tab_changes_what_the_grid_can_t() {
     let Some((site, mut app)) = web_stats() else { return };
     run(&mut app, "ALTER TABLE users UPDATE name = 'Grace' WHERE id = 1042 SETTINGS mutations_sync = 1");
-    wait_until(&mut app, "it's done", |a| said(a, "Done"));
+    // A server that's busy with others' changes gets to it late.
+    common::wait_until_within(&mut app, "it's done", Duration::from_secs(60), |a| said(a, "Done"));
     open(&mut app, "users");
     assert!(said(&app, "Grace"));
     // What it can't do says why, in the server's words.

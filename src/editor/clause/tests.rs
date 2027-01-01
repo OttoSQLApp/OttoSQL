@@ -37,7 +37,7 @@ fn orders(d: Dialect) -> Known {
         columns,
         vec![list("status", &["new", "paid", "it's late"])],
         vec![list("country", &["NL", "DE", "FR"]), list("status", &["seen"]), list("gift_note", &[])],
-        vec![routine("total_with_tax", false), routine("tidy_up", true)],
+        Some(vec![routine("total_with_tax", false), routine("tidy_up", true)]),
         d,
     )
 }
@@ -377,7 +377,7 @@ fn each_database_has_its_own_words() {
 fn a_word_typed_in_full_stays_on_top() {
     let offer = |marked: &str| offer(Clause::Where, Dialect::Postgres, marked, false);
     let columns = vec![column("id", "INTEGER"), column("id_card", "TEXT"), column("note", "TEXT")];
-    let known = Known::new("people", columns, vec![], vec![], vec![], Dialect::Postgres);
+    let known = Known::new("people", columns, vec![], vec![], Some(vec![]), Dialect::Postgres);
     let of_people = |text: &str| suggest(text, text.len(), Clause::Where, &known, false, Dialect::Postgres);
     let id = of_people("id").unwrap();
     assert_eq!((id.items[0].text.as_str(), id.items[1].text.as_str(), id.whole), ("id", "id_card", true));
@@ -394,7 +394,7 @@ fn a_table_or_a_column_can_have_any_name() {
         for table in ["Order Lines", "order", "shop.orders", "naïve 名前", "it's", "a--b", "x;y"] {
             let columns = vec![column("Total €", "TEXT"), column("order", "TEXT"), column("名前", "TEXT")];
             let values = vec![list("名前", &["名", "a;b", "--"])];
-            let known = Known::new(table, columns, vec![], values, vec![], d);
+            let known = Known::new(table, columns, vec![], values, Some(vec![]), d);
             let at = |marked: &str, forced| {
                 let cursor = marked.find('|').unwrap();
                 texts(suggest(&marked.replacen('|', "", 1), cursor, Clause::Where, &known, forced, d))
