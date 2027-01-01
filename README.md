@@ -85,6 +85,31 @@ OttoSQL connects to your databases straight from your computer, and Otto's reque
 the AI you picked, with your key. Nothing about you or how you use OttoSQL is sent anywhere. Once a
 day it asks GitHub whether a newer version is out, with no ID; Settings → Updates turns that off.
 
+## Install
+
+**macOS** 11 or later, Apple silicon or Intel, with [Homebrew](https://brew.sh):
+
+```sh
+brew install --cask OttoSQLApp/tap/ottosql
+```
+
+**Linux**: Ubuntu 20.04, Debian 10, RHEL 8 or later, on x86_64 or ARM64:
+
+```sh
+curl -fsSL https://ottosql.com/install.sh | sh
+```
+
+[The script](https://ottosql.com/install.sh) puts OttoSQL in your home folder, with no `sudo`, and
+in your applications menu. Or download the AppImage for
+[x86_64](https://github.com/OttoSQLApp/OttoSQL/releases/latest/download/OttoSQL-linux-x64.AppImage)
+or [ARM64](https://github.com/OttoSQLApp/OttoSQL/releases/latest/download/OttoSQL-linux-arm64.AppImage),
+and let it run with `chmod +x`.
+
+**Windows** 10 or later, 64-bit: download the installer from
+[ottosql.com/download](https://ottosql.com/download/).
+
+Once it's installed, it updates itself.
+
 ## Build from source
 
 You need a recent stable Rust (1.95 or newer). Install it from [rustup.rs](https://rustup.rs).

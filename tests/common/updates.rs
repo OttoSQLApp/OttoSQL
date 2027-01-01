@@ -289,7 +289,10 @@ impl Kit {
         let runtime =
             tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
         let (server, signer) = (Server::new(), Signer::new());
-        Self { folder, server, signer, copy, runtime, ctx: egui::Context::default(), now: SystemTime::now() }
+        // A little ahead of the real clock, which a launch reads for itself: were a launch later than
+        // this, by a second ticking over in between, the clock would seem to have been set back.
+        let now = SystemTime::now() + Duration::from_secs(60);
+        Self { folder, server, signer, copy, runtime, ctx: egui::Context::default(), now }
     }
 
     pub fn file(&self) -> PathBuf {

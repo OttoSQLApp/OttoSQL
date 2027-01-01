@@ -291,17 +291,21 @@ jobs:
       NOTES: |
         ## Installing it
 
-        Copies that are installed already update themselves. OttoSQL isn't signed by Apple or Microsoft yet, so your computer asks before it opens the first time.
+        Copies that are installed already update themselves.
 
-        **macOS**: install it with [Homebrew](https://brew.sh), and it just opens:
+        **macOS**: install it with [Homebrew](https://brew.sh):
 
         ```sh
         brew install --cask OttoSQLApp/tap/ottosql
         ```
 
-        Or download `OttoSQL.dmg`, open OttoSQL once, then choose Open Anyway in System Settings → Privacy & Security.
+        **Linux**: this puts it in your home folder and your applications menu, with no `sudo`:
 
-        **Windows**: when Windows stops the installer, choose More info, then Run anyway.
+        ```sh
+        curl -fsSL https://ottosql.com/install.sh | sh
+        ```
+
+        **Windows**: OttoSQL isn't signed by Microsoft yet, so when Windows stops the installer, choose More info, then Run anyway.
     steps:
       - uses: actions/download-artifact@v8
         with:
@@ -311,6 +315,12 @@ jobs:
         run: |
           files=(dist/*/*)
           printf '%s\n' "${files[@]}"
+          # What each file is, by its checksum. ottosql.com/install.sh finds the newest version for
+          # Linux in this, and checks its download against it.
+          for file in "${files[@]}"; do
+            printf '%s  %s\n' "$(sha256sum < "$file" | cut -d' ' -f1)" "${file##*/}"
+          done > SHA256SUMS
+          files+=(SHA256SUMS)
           # Not as a pre-release: GitHub leaves those out of releases/latest, where copies of
           # OttoSQL look for new versions.
           gh release create "$TAG" --draft --verify-tag --title "OttoSQL $VERSION" \
